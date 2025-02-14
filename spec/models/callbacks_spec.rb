@@ -9,39 +9,41 @@ describe "check callbacks" do
     user.comments << comment
 
     u = User.first
-    u.id.should == user.id
-    u.comments.count.should == 1
+    expect(u.id).to eq(user.id)
+    expect(u.comments.count).to eq(1)
+    
     u.destroy
-    u.comments.count.should == 0
+    expect(u.comments.count).to eq(0)
   end
 
   it "should fire before_create/before_destroy callbacks" do
-    CutoutAggregator.create
+    c = CutoutAggregator.create
+    expect(CutoutAggregator.count).to eq(1)
 
-    CutoutAggregator.count.should == 1
-    Cutout.create :filename => "1.jpg"
-    Cutout.create :filename => "2.jpg"
-    CutoutAggregator.last.revision.should == 2
+    Cutout.create filename: "1.jpg"
+    Cutout.create filename: "2.jpg"
+    expect(CutoutAggregator.last.revision).to eq(2)
+    
     Cutout.last.destroy
     Cutout.last.destroy
-    CutoutAggregator.count.should == 0
+    expect(CutoutAggregator.count).to eq(0)
   end
 
   it "should fire after_save/before_save callbacks" do
-    comment = Comment.new :text => "      Trim meeee !   "
+    comment = Comment.new text: "      Trim meeee !   "
     comment.save
-    Comment.first.text.should == "Trim meeee !"
+    expect(Comment.first.text).to eq("Trim meeee !")
 
-    user = User.new :first_name => "Robert", :last_name => "Pirsig"
+    user = User.new first_name: "Robert", last_name: "Pirsig"
     user.save
-    user.karma.should == 1000
+    expect(user.karma).to eq(1000)
 
     user.comments << comment
-    user.comments.count == 1
+    expect(user.comments.count).to eq(1)
 
     c = Comment.first
-    c.update_attributes :text => "Another brick in the wall"
+    c.update_attributes text: "Another brick in the wall"
 
-    User.first.karma.should == 975
+    expect(User.first.karma).to eq(975)
   end
 end

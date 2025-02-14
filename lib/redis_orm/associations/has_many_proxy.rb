@@ -41,7 +41,8 @@ module RedisOrm
           receiver_instance.set_expire_on_reference_key(__key__)
           
           record.get_indices.each do |index|
-            save_index_for_associated_record(index, record, [@reciever_model_name, @reciever_id, record.model_name.plural])
+            prefix = [@reciever_model_name, @reciever_id, record.model_name.plural]
+            save_index_for_associated_record(index, record, prefix)
           end
 
           if !@options[:as]
@@ -112,9 +113,9 @@ module RedisOrm
             @records << @foreign_models.to_s.singularize.camelize.constantize.find(id)
           else
             ids = if options[:order].to_s == 'desc'
-              $redis.zrevrangebyscore(prepared_index, Time.now.to_f, 0, :limit => limit)
+              $redis.zrevrangebyscore(prepared_index, Time.now.to_f, 0, limit: limit)
             else
-              $redis.zrangebyscore(prepared_index, 0, Time.now.to_f, :limit => limit)
+              $redis.zrangebyscore(prepared_index, 0, Time.now.to_f, limit: limit)
             end
             arr = @foreign_models.to_s.singularize.camelize.constantize.find(ids)
             @records += arr

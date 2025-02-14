@@ -53,9 +53,9 @@ module RedisOrm
               prepared_index.downcase! if index.options[:case_insensitive]
 
               if index.options[:unique]
-                $redis.del(prepared_index, id)
+                $redis.del(prepared_index, old_assoc.id)
               else
-                $redis.zrem(prepared_index, id)
+                $redis.zrem(prepared_index, old_assoc.id)
               end
             end
             
@@ -67,16 +67,16 @@ module RedisOrm
             prepared_index.downcase! if index.options[:case_insensitive]
 
             if index.options[:unique]
-              $redis.set(prepared_index, id)
+              $redis.set(prepared_index, assoc_with_record.id)
             else
-              $redis.zadd(prepared_index, Time.now.to_f, id)
+              $redis.zadd(prepared_index, Time.now.to_f, assoc_with_record.id)
             end
           end
 
           if !options[:as]
             if assoc_with_record.nil?
               # remove old assoc
-              $redis.zrem("#{old_assoc.model_name.singular}:#{old_assoc.id}:#{model_name.plural}", id) if old_assoc
+              $redis.zrem("#{old_assoc.model_name.singular}:#{old_assoc.id}:#{model_name.plural}", old_assoc.id) if old_assoc
             else
               # check whether *assoc_with_record* object has *belongs_to* declaration and TODO it states *self.model_name* and there is no record yet from the *assoc_with_record*'s side (in order not to provoke recursion)
               assoc_with_record_has_belongs_to_deslaration = class_associations[assoc_with_record.model_name.singular].detect{|h| [:belongs_to, :has_one].include?(h[:type]) && h[:foreign_model] == model_name.singular.to_sym} && assoc_with_record.send(model_name.singular.to_sym).nil?
@@ -86,7 +86,7 @@ module RedisOrm
                 assoc_with_record.send("#{model_name.singular}=", self)
               elsif class_associations[assoc_with_record.model_name.singular].detect{|h| :has_many == h[:type] && h[:foreign_models] == model_name.plural.to_sym} && !$redis.zrank("#{assoc_with_record.model_name.singular}:#{assoc_with_record.id}:#{model_name.plural}", self.id)
                 # remove old assoc
-                $redis.zrem("#{old_assoc.model_name.singular}:#{old_assoc.id}:#{model_name.plural}", id) if old_assoc
+                $redis.zrem("#{old_assoc.model_name.singular}:#{old_assoc.id}:#{model_name.plural}", old_assoc.id) if old_assoc
 
                 # create/add new ones
                 assoc_with_record.send(model_name.plural.to_sym).send(:"<<", self)

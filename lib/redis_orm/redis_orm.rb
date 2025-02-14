@@ -59,12 +59,19 @@ module RedisOrm
     @@use_uuid_as_id = {}
     @@descendants = []
     @@expire = Hash.new{|h,k| h[k] = {}}
+    @@callbacks = Hash.new{|h,k| h[k] = {}}
 
     class << self
-      extend ActiveModel::Callbacks
-      define_model_callbacks :create, :update, :destroy, :save
-
       def inherited(from)
+        [
+          :after_save, :before_save,
+          :after_create, :before_create,
+          :after_destroy, :before_destroy,
+          :after_update, :before_update
+        ].each do |callback_name|
+          @@callbacks[from.to_s.downcase][callback_name] = []
+        end
+
         @@descendants << from
       end
       
@@ -306,8 +313,57 @@ module RedisOrm
         end
       end
 
+      def after_save(callback)
+        @@callbacks[model_name.singular][:after_save] << callback
+      end
+
+      def before_save(callback)
+        @@callbacks[model_name.singular][:before_save] << callback
+      end
+
+      def after_create(callback)
+        @@callbacks[model_name.singular][:after_create] << callback
+      end
+
+      def before_create(callback)
+        @@callbacks[model_name.singular][:before_create] << callback
+      end
+
+      def after_destroy(callback)
+        @@callbacks[model_name.singular][:after_destroy] << callback
+      end
+          
+      def before_destroy(callback)
+        @@callbacks[model_name.singular][:before_destroy] << callback
+      end
+
+      def after_update(callback)
+        @@callbacks[model_name.singular][:after_update] << callback
+      end
+
+      def before_update(callback)
+        @@callbacks[model_name.singular][:before_update] << callback
+      end
+
+      def fire_callbacks(modifier)
+        before_modifier = "before_#{modifier}".to_sym
+        after_modifier = "after_#{modifier}".to_sym
+
+        before_callbacks = @@callbacks[model_name.singular][before_modifier]
+        before_callbacks.each{ |callback| self.send(callback) } if before_callbacks.present?
+
+        yield
+
+        after_callbacks = @@callbacks[model_name.singular][after_modifier]
+        after_callbacks.each{ |callback| self.send(callback) } if after_callbacks.present?
+      rescue StandardError => e
+        puts 'Error occured in your callbacks: ' + e.message
+      end
+
       def create(options = {})
-        run_callbacks :create do
+        obj = nil
+
+        fire_callbacks :create do
           obj = new(options, nil, false)
           obj.save
 
@@ -319,8 +375,9 @@ module RedisOrm
           end
           
           $redis.expire(obj.__redis_record_key, options[:expire_in].to_i) if !options[:expire_in].blank?
-          obj
         end
+
+        obj
       end
       
       # dynamic finders
@@ -365,7 +422,6 @@ module RedisOrm
           end
         end
       end
-
     end
 
     # could be invoked from has_many module (<< method)
@@ -467,7 +523,7 @@ module RedisOrm
       
       @persisted = was_persisted
 
-      # # if this model uses uuid then id is a string otherwise it should be casted to Integer class
+      ## if this model uses uuid then id is a string otherwise it should be casted to Integer class
       id = @@use_uuid_as_id[model_name.singular] ? id : id.to_i
 
       instance_variable_set(:"@id", id) if id
@@ -525,10 +581,25 @@ module RedisOrm
       else
         $redis.incr("#{model_name.singular}:id")
       end
-    end    
-    
+    end
+
+    def fire_callbacks(modifier)
+      before_modifier = "before_#{modifier}".to_sym
+      after_modifier = "after_#{modifier}".to_sym
+
+      before_callbacks = @@callbacks[model_name.singular][before_modifier]
+      before_callbacks.each{ |callback| self.send(callback) } if before_callbacks.present?
+
+      yield
+
+      after_callbacks = @@callbacks[model_name.singular][after_modifier]
+      after_callbacks.each{ |callback| self.send(callback) } if after_callbacks.present?
+    rescue StandardError => e
+      puts e.message
+    end
+
     def save
-      run_callbacks :save do
+      fire_callbacks :save do
         # return false if !valid?
 
         _check_mismatched_types_for_values
@@ -548,13 +619,21 @@ module RedisOrm
         # automatically update *modified_at* property if it was defined
         self.modified_at = Time.now if respond_to?(:modified_at)
 
-        _save_to_redis # main work done here
-        _save_new_indices
+        if !was_persisted
+          fire_callbacks :create do
+            _save_to_redis # main work done here
+            _save_new_indices
+          end
+        else
+          fire_callbacks :update do
+            _save_to_redis # main work done here
+            _save_new_indices
+          end
+        end
 
         changes_applied # for ActiveModel::Dirty
-
-        true # if there were no errors just return true, so *if obj.save* conditions would work
       end
+      self
     end
 
     def find_position_to_insert(sortable_key, value)
@@ -613,7 +692,7 @@ module RedisOrm
     end
 
     def destroy
-      run_callbacks :destroy do
+      fire_callbacks :destroy do
         @@properties[model_name.singular].each do |prop|
           property_value = instance_variable_get(:"@#{prop[:name]}").to_s
           $redis.hdel("#{model_name.singular}:#{@id}", prop[:name].to_s)

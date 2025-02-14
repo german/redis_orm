@@ -53,7 +53,7 @@ module RedisOrm
             record.get_indices.each do |index|
               # record.model_name.pluralize => foreign_models_name
               # TODO record.save_index
-              save_index_for_associated_record(index, record, [model_name, id, record.model_name.plural])
+              save_index_for_associated_record(index, record, [model_name.singular, id, record.model_name.plural])
             end
 
             # article.comments = [comment1, comment2] 

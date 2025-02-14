@@ -2,23 +2,23 @@ require 'spec_helper'
 
 describe "check indices for associations" do
   before(:each) do
-    @article = Article.new :title => "DHH drops OpenID on 37signals"
+    @article = Article.new(title: "DHH drops OpenID on 37signals")
     @article.save
 
     @article.should be
-    @article.title.should == "DHH drops OpenID on 37signals"
+    expect(@article.title).to eq("DHH drops OpenID on 37signals")
 
-    @comment1 = Comment.new :body => "test"
+    @comment1 = Comment.new(body: "test")
     @comment1.save
-    @comment1.should be
-    @comment1.body.should == "test"
-    @comment1.moderated.should == false
+    expect(@comment1).to be
+    expect(@comment1.body).to eq('test')
+    expect(@comment1.moderated).to eq(false)
     
-    @comment2 = Comment.new :body => "test #2", :moderated => true
+    @comment2 = Comment.new(body: "test #2", moderated: true)
     @comment2.save
-    @comment2.should be
-    @comment2.body.should == "test #2"
-    @comment2.moderated.should == true
+    expect(@comment2).to be
+    expect(@comment2.body).to eq('test #2')
+    expect(@comment2.moderated).to eq(true)
   end
 
   it "should properly find associated records (e.g. with :conditions, :order, etc options) '<<' used for association" do
@@ -62,16 +62,16 @@ describe "check indices for associations" do
     @article.comments = [@comment1, @comment2]
     @article.comments.count.should == 2
     
-    @article.comments.all(:limit => 1).size.should == 1
-    @article.comments.find(:first).should be
-    @article.comments.find(:first).id.should == @comment1.id
-    @article.comments.find(:last).should be
-    @article.comments.find(:last).id.should == @comment2.id
+    expect(@article.comments.all(limit: 1).size).to eq(1)
+    expect(@article.comments.find(:first)).to be
+    expect(@article.comments.find(:first).id).to eq(@comment1.id)
+    expect(@article.comments.find(:last)).to be
+    expect(@article.comments.find(:last).id).to eq(@comment2.id)
     
-    @article.comments.find(:all, :conditions => {:moderated => true}).size.should == 1
-    @article.comments.find(:all, :conditions => {:moderated => false}).size.should == 1
-    @article.comments.find(:all, :conditions => {:moderated => true})[0].id.should == @comment2.id
-    @article.comments.find(:all, :conditions => {:moderated => false})[0].id.should == @comment1.id
+    expect(@article.comments.find(:all, conditions: { moderated: true }).size).to eq(1)
+    expect(@article.comments.find(:all, conditions: { moderated: false }).size).to eq(1)
+    @article.comments.find(:all, conditions: { moderated: true })[0].id.should == @comment2.id
+    @article.comments.find(:all, conditions: { moderated: false })[0].id.should == @comment1.id
     
     @article.comments.find(:all, :conditions => {:moderated => true}, :limit => 1).size.should == 1
     @article.comments.find(:all, :conditions => {:moderated => false}, :limit => 1).size.should == 1
@@ -141,29 +141,35 @@ describe "check indices for associations" do
   it "should return first model if it exists when conditions contain associated object (belongs_to assoc established when creating object)" do
     user = User.create name: "Dmytro Samoilov", age: 99, wage: 35_000, first_name: "Dmytro", last_name: "Samoilov"
     
+    expect(Note.count).to eq(0)
+    expect(User.count).to eq(1)
+
     note = Note.create body: "a test to test", owner: user
+    puts Note.all.map(&:id).inspect
+    expect(Note.count).to eq(1)
     Note.create body: "aero" # just test what would *find* return if 2 exemplars of Note are created
     
+    puts Note.all.map(&:id).inspect
+    expect(Note.count).to eq(2)
     expect(User.count).to eq(1)
-    expect(Note.count).to eq(1)
 
-    note.owner.should == user
+    expect(note.owner).to eq(user)
     
-    Note.find(:all, :conditions => {:owner => user}).should == [note]
-    Note.find(:first, :conditions => {:owner => user}).should == note
+    expect(Note.find(:all, conditions: {owner: user})).to eq([note])
+    expect(Note.find(:first, conditions: {owner: user})).to eq(note)
   end
   
   it "should return first model if it exists when conditions contain associated object (has_one assoc established when creating object)" do
     profile = Profile.create title: "a test to test", name: "german"
-    user = User.create name: "Dmitrii Samoilov", age: 99, wage: 35_000, first_name: "Dmitrii", last_name: "Samoilov", profile: profile
-    User.create name: "Warren Buffet", age: 399, wage: 12_235_000, first_name: "Warren", last_name: "Buffet"
-    
-    User.count.should == 2
-    Profile.count.should == 1
+    expect(Profile.count).to eq(1)
 
-    profile.user.should == user
+    user = User.create name: "Dmytro Samoilov", age: 99, wage: 35_000, first_name: "Dmytro", last_name: "Samoilov", profile: profile
+    User.create name: "Warren Buffet", age: 399, wage: 12_235_000, first_name: "Warren", last_name: "Buffet"    
+    expect(User.count).to eq(2)
+
+    expect(profile.user).to eq(user)
     
-    User.find(:all, :conditions => {:profile => profile}).should == [user]
-    User.find(:first, :conditions => {:profile => profile}).should == user
+    expect(User.find(:all, conditions: {profile: profile})).to eq([user])
+    expect(User.find(:first, conditions: {profile: profile})).to eq(user)
   end
 end
