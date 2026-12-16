@@ -13,24 +13,86 @@ require 'active_support/core_ext/time/zones'
 require 'active_support/core_ext/numeric'
 require 'active_support/core_ext/time/calculations' # local_time for to_time(:local)
 require 'active_support/core_ext/string/conversions' # to_time
+require 'active_support/core_ext/hash/keys' # deep_stringify_keys
 
 module RedisOrm
+  class << self
+    attr_writer :logger, :redis
+
+    #   RedisOrm.configure do |config|
+    #     config.redis = Redis.new(url: ENV["REDIS_URL"])
+    #     config.logger = Rails.logger
+    #   end
+    def configure
+      yield self
+    end
+
+    # the connection every model uses; falls back to the $redis global older apps set up
+    def redis
+      @redis || $redis || raise(Error, "no Redis connection: set RedisOrm.redis = Redis.new(...)")
+    end
+
+    # shared by every model that calls *use_uuid_as_id*
+    def uuid_generator
+      @uuid_generator ||= UUID.new
+    end
+
+    # warnings about data that couldn't be read back properly; set it to Rails.logger in a Rails app
+    def logger
+      @logger ||= Logger.new($stderr, level: Logger::WARN, progname: "redis_orm")
+    end
+  end
+
   # there is no Boolean class in Ruby so defining a special class to specify TrueClass or FalseClass objects
   class Boolean; end
 
+  # base class of every error raised by RedisOrm
+  class Error < StandardError
+  end
+
   # it's raised when found request was initiated on the property/properties which have no index on it
-  class NotIndexFound < StandardError
+  class NotIndexFound < Error
   end
 
-  class RecordNotFound < StandardError
-  end
-  
-  class TypeMismatchError < StandardError
+  class RecordNotFound < Error
   end
 
-  class ArgumentsMismatch < StandardError
+  class TypeMismatchError < Error
   end
-  
+
+  class ArgumentsMismatch < Error
+  end
+
+  # raised by #save! and .create! when validations fail
+  class RecordInvalid < Error
+    attr_reader :record
+
+    def initialize(record)
+      @record = record
+      super("Validation failed: #{record.errors.full_messages.join(', ')}")
+    end
+  end
+
+  # raised by #save! and .create! when a before_* callback throws :abort
+  class RecordNotSaved < Error
+    attr_reader :record
+
+    def initialize(message, record = nil)
+      @record = record
+      super(message)
+    end
+  end
+
+  # raised by #destroy! when a before_destroy callback throws :abort
+  class RecordNotDestroyed < Error
+    attr_reader :record
+
+    def initialize(message, record = nil)
+      @record = record
+      super(message)
+    end
+  end
+
   class Index
     attr_accessor :name, :options
 
@@ -41,59 +103,91 @@ module RedisOrm
   end
 
   class Base
-    include ActiveModel::API
+    # included here, not in *inherited*: there they would land on Base only after the first model
+    # was already defined, and models would share Base's validators
+    include ActiveModel::Model
     include ActiveModel::Validations
     include ActiveModel::Dirty
     include ActiveModel::Conversion
 
+    # before_/after_/around_ save, create, update and destroy; a before callback halts with *throw :abort*
+    extend ActiveModel::Callbacks
+    define_model_callbacks :save, :create, :update, :destroy
+
     include Utils
     include Associations::HasManyHelper
-    
     extend Associations::BelongsTo
     extend Associations::HasMany
     extend Associations::HasOne
 
-    @@properties = Hash.new{|h,k| h[k] = []}
-    @@indices = Hash.new{|h,model_name| h[model_name] = []} # compound indices are available too
-    @@associations = Hash.new{|h,model_name| h[model_name] = []}
-    @@use_uuid_as_id = {}
-    @@descendants = []
-    @@expire = Hash.new{|h,k| h[k] = {}}
-    @@callbacks = Hash.new{|h,k| h[k] = {}}
-
     class << self
-      def inherited(from)
-        [
-          :after_save, :before_save,
-          :after_create, :before_create,
-          :after_destroy, :before_destroy,
-          :after_update, :before_update
-        ].each do |callback_name|
-          @@callbacks[from.to_s.downcase][callback_name] = []
-        end
+      # Each model keeps its own definitions (a subclass of a model starts empty, as before).
+      # RedisOrm::Base.descendants comes from ActiveSupport.
 
-        @@descendants << from
+      # [{name: :title, class: "String", options: {...}}, ...]
+      def properties
+        @properties ||= []
       end
-      
-      def descendants
-        @@descendants
+
+      # Index objects; compound indices are available too
+      def indices
+        @indices ||= []
       end
-      
+
+      # [{type: :belongs_to, foreign_model: :user, options: {...}}, ...]
+      def associations
+        @associations ||= []
+      end
+
+      # {seconds: 600, options: {if: proc}} once *expire* was called
+      def expire_settings
+        @expire_settings ||= {}
+      end
+
+      def uses_uuid_as_id?
+        @use_uuid_as_id == true
+      end
+
+      # the first part of every key of this model ("user" in "user:1"); defaults to the model name
+      def key_prefix
+        @key_prefix ||= Keys.claim(model_name.singular, self)
+      end
+
+      # for a model whose default prefix is taken (Admin::User and AdminUser are both "admin_user")
+      # or whose records should live under other keys; existing records stay under the old ones
+      def key_prefix=(prefix)
+        @key_prefix = Keys.claim(prefix.to_s, self)
+      end
+
+      # the model class for an association name like :article or :brochure, even inside a module
+      def model_for(name)
+        class_name = name.to_s.camelize
+        models = RedisOrm::Base.descendants
+        models.detect { |model| model.name == class_name } ||
+          models.detect { |model| model.name.to_s.split('::').last == class_name }
+      end
+
       # *options* currently supports
       #   *unique* Boolean
       #   *case_insensitive* Boolean
       def index(name, options = {})
-        @@indices[model_name.singular] << Index.new(name, options)
+        indices << Index.new(name, options)
       end
 
       def property(property_name, class_name, options = {})
-        @@properties[model_name.singular] << {
+        key_prefix # claims the prefix now, so that a clash with another model shows up when the app loads
+
+        properties << {
           name: property_name, class: class_name.to_s, options: options
         }
 
         attr_accessor property_name
 
         define_method "#{property_name}=".to_sym do |val|
+          # stored as JSON, so keys come back as strings: use them from the start, so that a record looks
+          # the same before and after reloading (this also copies the hash, so records don't share a :default)
+          val = val.deep_stringify_keys if class_name.to_s == 'Hash' && val.is_a?(Hash)
+
           public_send("#{property_name}_will_change!") unless val == instance_variable_get(:"@#{property_name}")
           instance_variable_set(:"@#{property_name}", val)
         end
@@ -112,16 +206,15 @@ module RedisOrm
       end
       
       def expire(seconds, options = {})
-        @@expire[model_name.singular] = {seconds: seconds, options: options}
+        @expire_settings = {seconds: seconds, options: options}
       end
 
       def use_uuid_as_id
-        @@use_uuid_as_id[model_name.singular] = true
-        @@uuid = UUID.new
+        @use_uuid_as_id = true
       end
       
       def count
-        $redis.zcard("#{model_name.singular}:ids").to_i
+        RedisOrm.redis.zcard(Keys.ids(key_prefix)).to_i
       end
 
       def first(options = {})
@@ -136,7 +229,7 @@ module RedisOrm
         properties.map!{|p| p.to_sym}
         method_name = options[:first] ? :detect : :select
         
-        @@indices[model_name.singular].public_send(method_name) do |index|
+        indices.public_send(method_name) do |index|
           if index.name.is_a?(Array) && index.name.size == properties.size
             # check the elements not taking into account their order
             (index.name & properties).size == properties.size
@@ -147,23 +240,17 @@ module RedisOrm
       end
       
       def construct_prepared_index(index, conditions_hash)
-        prepared_index = model_name.singular.to_s
-       
         # in order not to depend on order of keys in *:conditions* hash we rather interate over
         # the index itself and find corresponding values in *:conditions* hash
         if index.name.is_a?(Array)
           index.name.each do |key|
             # raise if User.find_by_firstname_and_castname => there's no *castname* in User's properties
-            raise ArgumentsMismatch if !@@properties[model_name.singular].detect{|p| p[:name] == key.to_sym}
-            prepared_index += ":#{key}:#{conditions_hash[key]}"
+            raise ArgumentsMismatch if !properties.detect{|p| p[:name] == key.to_sym}
           end
-        else
-          prepared_index += ":#{index.name}:#{conditions_hash[index.name]}"
         end
-              
-        prepared_index.downcase! if index.options[:case_insensitive]
-        
-        prepared_index
+
+        pairs = Array(index.name).map { |key| [key, conditions_hash[key]] }
+        Keys.index(key_prefix, pairs, case_insensitive: index.options[:case_insensitive])
       end
       
       # TODO refactor this messy function
@@ -177,11 +264,11 @@ module RedisOrm
         end
         
         order_max_limit = Time.now.to_f
-        ids_key = "#{model_name.singular}:ids"
+        ids_key = Keys.ids(key_prefix)
         index = nil
 
         prepared_index = if !options[:conditions].blank? && options[:conditions].is_a?(Hash)
-          properties = options[:conditions].collect{|key, value| key}
+          condition_keys = options[:conditions].keys
           
           # if some condition includes object => get only the id of this object
           conds = options[:conditions].inject({}) do |sum, item|
@@ -193,14 +280,14 @@ module RedisOrm
             end
           end
 
-          index = find_indices(properties, {first: true})
+          index = find_indices(condition_keys, {first: true})
           
           raise NotIndexFound if !index
 
           construct_prepared_index(index, conds)
         else
           if options[:order] && options[:order].is_a?(Array)
-            model_name.singular
+            key_prefix
           else
             ids_key
           end
@@ -212,13 +299,13 @@ module RedisOrm
         direction = if !options[:order].blank?
           property = {}
           dir = if options[:order].is_a?(Array)
-            property = @@properties[model_name.singular].detect{|prop| prop[:name].to_s == options[:order].first.to_s}
+            property = properties.detect{|prop| prop[:name].to_s == options[:order].first.to_s}
             # for String values max limit for search key could be 1.0, but for Numeric values there's actually no limit
             order_max_limit = 100_000_000_000
-            ids_key = "#{prepared_index}:#{options[:order].first}_ids"
+            ids_key = Keys.sortable(prepared_index, options[:order].first)
             options[:order].size == 2 ? options[:order].last : 'asc'
           else
-            property = @@properties[model_name.singular].detect{|prop| prop[:name].to_s == options[:order].to_s}
+            property = properties.detect{|prop| prop[:name].to_s == options[:order].to_s}
             ids_key = prepared_index
             options[:order]
           end
@@ -233,7 +320,7 @@ module RedisOrm
 
         if order_by_property_is_string
           if direction.to_s == 'desc'
-            ids_length = $redis.llen(ids_key)
+            ids_length = RedisOrm.redis.llen(ids_key)
             limit = if options[:offset] && options[:limit]
               [(ids_length - options[:offset].to_i - options[:limit].to_i), (ids_length - options[:offset].to_i - 1)]
             elsif options[:limit]
@@ -243,7 +330,7 @@ module RedisOrm
             else
               [0, -1]
             end
-            $redis.lrange(ids_key, *limit).reverse.compact.collect{|id| find(id.split(':').last)}
+            RedisOrm.redis.lrange(ids_key, *limit).reverse.compact.collect{|id| find(id.split(':').last)}
           else
             limit = if options[:offset] && options[:limit]
               [options[:offset].to_i, (options[:offset].to_i + options[:limit].to_i)]
@@ -254,18 +341,18 @@ module RedisOrm
             else
               [0, -1]
             end
-            $redis.lrange(ids_key, *limit).compact.collect{|id| find(id.split(':').last)}
+            RedisOrm.redis.lrange(ids_key, *limit).compact.collect{|id| find(id.split(':').last)}
           end
         else
           if index && index.options[:unique]
-            id = $redis.get prepared_index
+            id = RedisOrm.redis.get prepared_index
             model_name.to_s.camelize.constantize.find(id)
           else
             if direction.to_s == 'desc'
-              ids = $redis.zrevrangebyscore(ids_key, order_max_limit, 0, limit: limit).compact
+              ids = RedisOrm.redis.zrevrangebyscore(ids_key, order_max_limit, 0, limit: limit).compact
               ids.collect{|id| find(id)}
             else
-              $redis.zrangebyscore(ids_key, 0, order_max_limit, limit: limit).compact.collect{|id| find(id)}
+              RedisOrm.redis.zrangebyscore(ids_key, 0, order_max_limit, limit: limit).compact.collect{|id| find(id)}
             end
           end
         end
@@ -275,7 +362,7 @@ module RedisOrm
         if args.first.is_a?(Array)
           return [] if args.first.empty?
           args.first.map do |id|
-            record = $redis.hgetall "#{model_name.singular}:#{id}"
+            record = RedisOrm.redis.hgetall Keys.record(key_prefix, id)
             if record && !record.empty?
               new(record, id, true)
             end
@@ -298,7 +385,7 @@ module RedisOrm
               all(options.merge({ limit: 1, order: reversed }))[0]
             else
               id = first
-              record = $redis.hgetall "#{model_name.singular}:#{id}"
+              record = RedisOrm.redis.hgetall Keys.record(key_prefix, id)
               record && record.empty? ? nil : new(record, id, true)
           end
         end        
@@ -313,114 +400,68 @@ module RedisOrm
         end
       end
 
-      def after_save(callback)
-        @@callbacks[model_name.singular][:after_save] << callback
-      end
-
-      def before_save(callback)
-        @@callbacks[model_name.singular][:before_save] << callback
-      end
-
-      def after_create(callback)
-        @@callbacks[model_name.singular][:after_create] << callback
-      end
-
-      def before_create(callback)
-        @@callbacks[model_name.singular][:before_create] << callback
-      end
-
-      def after_destroy(callback)
-        @@callbacks[model_name.singular][:after_destroy] << callback
-      end
-          
-      def before_destroy(callback)
-        @@callbacks[model_name.singular][:before_destroy] << callback
-      end
-
-      def after_update(callback)
-        @@callbacks[model_name.singular][:after_update] << callback
-      end
-
-      def before_update(callback)
-        @@callbacks[model_name.singular][:before_update] << callback
-      end
-
-      def fire_callbacks(modifier)
-        before_modifier = "before_#{modifier}".to_sym
-        after_modifier = "after_#{modifier}".to_sym
-
-        before_callbacks = @@callbacks[model_name.singular][before_modifier]
-        before_callbacks.each{ |callback| self.send(callback) } if before_callbacks.present?
-
-        yield
-
-        after_callbacks = @@callbacks[model_name.singular][after_modifier]
-        after_callbacks.each{ |callback| self.send(callback) } if after_callbacks.present?
-      rescue StandardError => e
-        puts 'Error occured in your callbacks: ' + e.message
-      end
-
+      # callbacks (save, create, ...) run inside *save*, on the instance;
+      # returns the record, unsaved if it was invalid or a callback halted
       def create(options = {})
-        obj = nil
+        _create(options, &:save)
+      end
 
-        fire_callbacks :create do
-          obj = new(options, nil, false)
-          obj.save
+      # like *create*, but raises RecordInvalid or RecordNotSaved instead of returning an unsaved record
+      def create!(options = {})
+        _create(options, &:save!)
+      end
 
-          # make possible binding related models while creating class instance
-          options.each do |k, v|
-            if @@associations[model_name.singular].detect{|h| h[:foreign_model] == k.to_sym || h[:options][:as] == k.to_sym}
-              obj.send("#{k}=", v)
-            end
+      private def _create(options)
+        expire_in = options[:expire_in] || options["expire_in"]
+        obj = new(options.except(:expire_in, "expire_in"), nil, false)
+        return obj unless yield(obj)
+
+        # make possible binding related models while creating class instance
+        options.each do |k, v|
+          if associations.detect{|h| h[:foreign_model] == k.to_sym || h[:options][:as] == k.to_sym}
+            obj.send("#{k}=", v)
           end
-          
-          $redis.expire(obj.__redis_record_key, options[:expire_in].to_i) if !options[:expire_in].blank?
         end
+
+        RedisOrm.redis.expire(obj.__redis_record_key, expire_in.to_i) if !expire_in.blank?
 
         obj
       end
       
-      # dynamic finders
+      DYNAMIC_FINDER = /\Afind_(all_)?by_(\w+)\z/
+
+      # dynamic finders: find_by_first_name("Robert"), find_all_by_first_name_and_last_name("Robert", "Plant")
       def method_missing(method_name, *args, &block)
-        if method_name =~ /^find_(all_)?by_(\w*)/
-          
-          index = if $2
-            properties = $2.split('_and_')
-            raise ArgumentsMismatch if properties.size != args.size
-            properties_hash = {}
-            properties.each_with_index do |prop, i| 
-              properties_hash.merge!({prop.to_sym => args[i]})
-            end
-            find_indices(properties, :first => true)
-          end
+        match = DYNAMIC_FINDER.match(method_name.to_s)
+        return super unless match
 
-          raise NotIndexFound if !index
-          
-          prepared_index = construct_prepared_index(index, properties_hash)
+        find_all = !match[1].nil?
+        properties = match[2].split('_and_')
+        raise ArgumentsMismatch if properties.size != args.size
+        properties_hash = properties.map(&:to_sym).zip(args).to_h
 
-          if method_name =~ /^find_by_(\w*)/
-            id = if index.options[:unique]            
-              $redis.get prepared_index
-            else
-              $redis.zrangebyscore(prepared_index, 0, Time.now.to_f, :limit => [0, 1])[0]
-            end
-            model_name.to_s.camelize.constantize.find(id)
-          elsif method_name =~ /^find_all_by_(\w*)/
-            records = []          
+        index = find_indices(properties, :first => true)
+        raise NotIndexFound if !index
 
-            if index.options[:unique]            
-              id = $redis.get prepared_index
-              records << model_name.to_s.camelize.constantize.find(id)
-            else
-              ids = $redis.zrangebyscore(prepared_index, 0, Time.now.to_f)
-              records += model_name.to_s.camelize.constantize.find(ids)
-            end          
+        prepared_index = construct_prepared_index(index, properties_hash)
 
-            records
+        if !find_all
+          id = if index.options[:unique]
+            RedisOrm.redis.get prepared_index
           else
-            nil
+            RedisOrm.redis.zrangebyscore(prepared_index, 0, Time.now.to_f, :limit => [0, 1])[0]
           end
+          model_name.to_s.camelize.constantize.find(id)
+        elsif index.options[:unique]
+          [model_name.to_s.camelize.constantize.find(RedisOrm.redis.get(prepared_index))]
+        else
+          ids = RedisOrm.redis.zrangebyscore(prepared_index, 0, Time.now.to_f)
+          model_name.to_s.camelize.constantize.find(ids)
         end
+      end
+
+      def respond_to_missing?(method_name, include_private = false)
+        DYNAMIC_FINDER.match?(method_name.to_s) || super
       end
     end
 
@@ -428,17 +469,13 @@ module RedisOrm
     def to_a
       [self]
     end
- 
-    def persisted?
-      self.id.present?
-    end
 
     def __redis_record_key
-      "#{model_name.singular}:#{id}"
+      Keys.record(self.class.key_prefix, id)
     end
    
     def set_expire_on_reference_key(key)
-      class_expire = @@expire[model_name.singular]
+      class_expire = self.class.expire_settings
 
       # if class method *expire* was invoked and number of seconds was specified then set expiry date on the HSET record key
       if class_expire[:seconds]
@@ -449,39 +486,24 @@ module RedisOrm
           set_expire = class_expire[:options][:if][self]  # invoking specified *:if* Proc with current record as *self* 
         end
 
-        $redis.expire(key, class_expire[:seconds].to_i) if set_expire
+        RedisOrm.redis.expire(key, class_expire[:seconds].to_i) if set_expire
       end
     end
    
     # is called from RedisOrm::Associations::HasMany to save backlinks to saved records
     def get_associations
-      @@associations[self.model_name.singular]
+      self.class.associations
     end
 
     # is called from RedisOrm::Associations::HasMany to correctly save indices for associated records
     def get_indices
-      @@indices[self.model_name.singular]
+      self.class.indices
     end
     
-    def cast_to(type:, value:)
-      case type
-      when 'Time'
-        value.to_s.to_time(:local) rescue Time.now
-      when 'DateTime'
-        ::DateTime.parse(value.to_s, false) rescue DateTime.now
-      when 'Integer'
-        value.to_i
-      when 'Float'
-        value.to_f
-      when 'RedisOrm::Boolean'
-        (value == "false" || value == false) ? false : true
-      when 'Array'
-        JSON.parse(value) rescue []
-      when 'Hash'
-        JSON.parse(value) rescue {}
-      else
-        value.to_s
-      end
+    # a value read from redis as the property's type; +name+ (the property) is only used to say
+    # which value couldn't be read
+    def cast_to(type:, value:, name: nil)
+      Types.deserialize(type, value, context: "#{model_name.name}##{name}")
     end
 
     def initialize(attributes = {}, id = nil, was_persisted = false)
@@ -490,10 +512,10 @@ module RedisOrm
 
       if was_persisted # then we need to normalize values from Strings
         attributes.map do |attribute, value|
-          property = @@properties[model_name.singular].find { |prop| prop[:name].to_s == attribute.to_s }
+          property = self.class.properties.find { |prop| prop[:name].to_s == attribute.to_s }
 
           prop_value = if property && property[:class].to_s != value.class.to_s
-            cast_to(type: property[:class], value: value)
+            cast_to(type: property[:class], value: value, name: attribute)
           else
             value
           end
@@ -502,7 +524,7 @@ module RedisOrm
       end
 
       if ! was_persisted
-        @@properties[model_name.singular].each do |prop|
+        self.class.properties.each do |prop|
           calculated_value = if aligned_attributes[prop[:name]].nil? && !prop[:options][:default].nil?
             if prop[:options][:default].is_a?(Proc)
               prop[:options][:default].call
@@ -520,13 +542,16 @@ module RedisOrm
       end
 
       super(aligned_attributes)
-      
+
+      # values just read from redis are not changes (otherwise every attribute would look changed from nil,
+      # and the indices built from the "previous" values could not be found on update)
+      clear_changes_information if was_persisted
+
       @persisted = was_persisted
 
       ## if this model uses uuid then id is a string otherwise it should be casted to Integer class
-      id = @@use_uuid_as_id[model_name.singular] ? id : id.to_i
-
-      instance_variable_set(:"@id", id) if id
+      # (new records keep a nil id: nil.to_i would turn it into 0)
+      @id = self.class.uses_uuid_as_id? ? id : id.to_i unless id.nil?
 
       self
     end
@@ -539,7 +564,7 @@ module RedisOrm
     
     def to_s
       inspected = "<#{model_name.name} id: #{@id}, "
-      inspected += @@properties[model_name.singular].inject([]) do |sum, prop|
+      inspected += self.class.properties.inject([]) do |sum, prop|
         property_value = instance_variable_get(:"@#{prop[:name]}")
         property_value = '"' + property_value.to_s + '"' if prop[:class].eql?("String")
         property_value = 'nil' if property_value.nil?
@@ -550,10 +575,10 @@ module RedisOrm
     end
     
     def ==(other)
-      raise "this object could be comparable only with object of the same class" if other.class != self.class
+      return false if other.class != self.class
 
       same = true
-      @@properties[model_name.singular].each do |prop|
+      self.class.properties.each do |prop|
         other_val = other.public_send(prop[:name])
         self_val = public_send(prop[:name])
         # The issue occurs because ruby Time makes comparison with fractions of seconds. 
@@ -576,77 +601,53 @@ module RedisOrm
     end
 
     def get_next_id
-      if @@use_uuid_as_id[model_name.singular]
-        @@uuid.generate(:compact)
+      if self.class.uses_uuid_as_id?
+        RedisOrm.uuid_generator.generate(:compact)
       else
-        $redis.incr("#{model_name.singular}:id")
+        RedisOrm.redis.incr(Keys.id_counter(self.class.key_prefix))
       end
     end
 
-    def fire_callbacks(modifier)
-      before_modifier = "before_#{modifier}".to_sym
-      after_modifier = "after_#{modifier}".to_sym
-
-      before_callbacks = @@callbacks[model_name.singular][before_modifier]
-      before_callbacks.each{ |callback| self.send(callback) } if before_callbacks.present?
-
-      yield
-
-      after_callbacks = @@callbacks[model_name.singular][after_modifier]
-      after_callbacks.each{ |callback| self.send(callback) } if after_callbacks.present?
-    rescue StandardError => e
-      puts e.message
-    end
-
+    # returns self, or false if the record is invalid or a before_* callback threw :abort
     def save
-      fire_callbacks :save do
-        # return false if !valid?
+      return false if !self.valid?
 
-        _check_mismatched_types_for_values
-        
-        # store here initial persisted flag so we could invoke :after_create callbacks in the end of *save* function
-        was_persisted = persisted?
+      saved = false
 
-        if persisted? # then there might be old indices
-          _check_indices_for_persisted # remove old indices if needed
-        else # !persisted?
-          @id = get_next_id
-          $redis.zadd "#{model_name.singular}:ids", Time.now.to_f, @id
-          @persisted = true
-          self.created_at = Time.now if respond_to?(:created_at) && self.created_at.nil?
+      # thrown when a before_create/before_update callback halts, so that after_save doesn't run either
+      catch(:_redis_orm_halted) do
+        run_callbacks :save do
+          _check_mismatched_types_for_values
+
+          completed = persisted? ? run_callbacks(:update) { _update_record } : run_callbacks(:create) { _create_record }
+          throw :_redis_orm_halted unless completed
+
+          changes_applied # for ActiveModel::Dirty
+          saved = true
         end
-
-        # automatically update *modified_at* property if it was defined
-        self.modified_at = Time.now if respond_to?(:modified_at)
-
-        if !was_persisted
-          fire_callbacks :create do
-            _save_to_redis # main work done here
-            _save_new_indices
-          end
-        else
-          fire_callbacks :update do
-            _save_to_redis # main work done here
-            _save_new_indices
-          end
-        end
-
-        changes_applied # for ActiveModel::Dirty
       end
-      self
+
+      saved ? self : false
+    end
+
+    # like *save*, but raises RecordInvalid (validation failed) or RecordNotSaved (a callback halted)
+    def save!
+      return self if save
+      raise RecordInvalid.new(self) if errors.any?
+      raise RecordNotSaved.new("Failed to save the record: a before_* callback threw :abort", self)
     end
 
     def find_position_to_insert(sortable_key, value)
-      end_index = $redis.llen(sortable_key)
+      end_index = RedisOrm.redis.llen(sortable_key)
 
       return 0 if end_index == 0
       
       start_index = 0
       pivot_index = end_index / 2
 
-      start_el = $redis.lindex(sortable_key, start_index)
-      end_el   = $redis.lindex(sortable_key, end_index - 1)
-      pivot_el = $redis.lindex(sortable_key, pivot_index)
+      start_el = RedisOrm.redis.lindex(sortable_key, start_index)
+      end_el   = RedisOrm.redis.lindex(sortable_key, end_index - 1)
+      pivot_el = RedisOrm.redis.lindex(sortable_key, pivot_index)
 
       while start_index != end_index
         # aa..ab..ac..bd <- ad
@@ -670,9 +671,9 @@ module RedisOrm
           pivot_index = pivot_index + ((end_index - pivot_index) / 2)
           end_index   = end_index          
         end
-        start_el = $redis.lindex(sortable_key, start_index)
-        end_el   = $redis.lindex(sortable_key, end_index - 1)
-        pivot_el = $redis.lindex(sortable_key, pivot_index)
+        start_el = RedisOrm.redis.lindex(sortable_key, start_index)
+        end_el   = RedisOrm.redis.lindex(sortable_key, end_index - 1)
+        pivot_el = RedisOrm.redis.lindex(sortable_key, pivot_index)
       end
       start_el
     end
@@ -691,81 +692,57 @@ module RedisOrm
       save
     end
 
+    # returns true, or false if a before_destroy callback threw :abort
     def destroy
-      fire_callbacks :destroy do
-        @@properties[model_name.singular].each do |prop|
-          property_value = instance_variable_get(:"@#{prop[:name]}").to_s
-          $redis.hdel("#{model_name.singular}:#{@id}", prop[:name].to_s)
-          
-          if prop[:options][:sortable]
-            if prop[:class].eql?("String")
-              $redis.lrem "#{model_name.singular}:#{prop[:name]}_ids", 1, "#{property_value}:#{@id}"
-            else
-              $redis.zrem "#{model_name.singular}:#{prop[:name]}_ids", @id
-            end
-          end
+      run_callbacks :destroy do
+        # reference indices are keyed by the associated record, so resolve them before the links are deleted below
+        reference_index_keys = get_indices.select { |index| index.options[:reference] }.filter_map do |index|
+          associated = public_send(index.name)
+          [index, _reference_index_key(index, associated)] if associated
         end
 
-        $redis.zrem "#{model_name.singular}:ids", @id
+        _remove_sortable_entries
+
+        self.class.properties.each do |prop|
+          RedisOrm.redis.hdel(__redis_record_key, prop[:name].to_s)
+        end
+
+        RedisOrm.redis.zrem Keys.ids(self.class.key_prefix), @id
 
         # also we need to delete *indices* of associated records
-        if !@@associations[model_name.singular].empty?
-          @@associations[model_name.singular].each do |assoc|
-            if :belongs_to == assoc[:type]
-              # if assoc has :as option
-              foreign_model_name = assoc[:options][:as] ? assoc[:options][:as].to_sym : assoc[:foreign_model].to_sym
-              
-              if !self.send(foreign_model_name).nil?
-                @@indices[model_name.singular].each do |index|
-                  keys_to_delete = if index.name.is_a?(Array)
-                    full_index = index.name.inject([]){|sum, index_part| sum << index_part}.join(':')
-                    $redis.keys "#{foreign_model_name}:#{self.public_send(foreign_model_name).id}:#{model_name.plural}:#{full_index}:*"
-                  else
-                    ["#{foreign_model_name}:#{self.send(foreign_model_name).id}:#{model_name.plural}:#{index.name}:#{self.public_send(index.name)}"]
-                  end
-                  keys_to_delete.each do |key| 
-                    index.options[:unique] ? $redis.del(key) : $redis.zrem(key, @id)
-                  end
-                end
-              end
-            end
-          end
+        _associated_index_prefixes.each do |prefix|
+          _value_indices.each { |index| _remove_from_index(_index_key(index, prefix), index) }
         end
       
         # also we need to delete *links* to associated records
-        if !@@associations[model_name.singular].empty?
-          @@associations[model_name.singular].each do |assoc|
+        if !self.class.associations.empty?
+          self.class.associations.each do |assoc|
 
-            foreign_model  = ""
             records = []
 
             case assoc[:type]
               when :belongs_to
-                foreign_model = assoc[:foreign_model].to_s
                 foreign_model_name = assoc[:options][:as] ? assoc[:options][:as] : assoc[:foreign_model]
                 if assoc[:options][:polymorphic]
                   records << self.send(foreign_model_name)
-                  # get real foreign_model's name in order to delete backlinks properly
-                  foreign_model = $redis.get("#{model_name.singular}:#{id}:#{foreign_model_name}_type")
-                  $redis.del("#{model_name.singular}:#{id}:#{foreign_model_name}_type")
-                  $redis.del("#{model_name.singular}:#{id}:#{foreign_model_name}_id")
+                  RedisOrm.redis.del(Keys.polymorphic_type(self.class.key_prefix, @id, foreign_model_name))
+                  RedisOrm.redis.del(Keys.polymorphic_id(self.class.key_prefix, @id, foreign_model_name))
                 else
                   records << self.send(foreign_model_name)
-                  $redis.del "#{model_name.singular}:#{@id}:#{assoc[:foreign_model]}"
+                  # under the :as name, like the setter stores it
+                  RedisOrm.redis.del Keys.association(self.class.key_prefix, @id, foreign_model_name)
                 end
               when :has_one
-                foreign_model = assoc[:foreign_model].to_s
                 foreign_model_name = assoc[:options][:as] ? assoc[:options][:as] : assoc[:foreign_model]
                 records << self.send(foreign_model_name)
 
-                $redis.del "#{model_name.singular}:#{@id}:#{assoc[:foreign_model]}"
+                RedisOrm.redis.del Keys.association(self.class.key_prefix, @id, foreign_model_name)
               when :has_many
-                foreign_model = assoc[:foreign_models].to_s.singularize
                 foreign_models_name = assoc[:options][:as] ? assoc[:options][:as] : assoc[:foreign_models]
                 records += self.send(foreign_models_name)
 
                 # delete all members             
-                $redis.zremrangebyscore "#{model_name.singular}:#{@id}:#{assoc[:foreign_models]}", 0, Time.now.to_f
+                RedisOrm.redis.del Keys.association(self.class.key_prefix, @id, foreign_models_name)
             end
 
             # check whether foreign_model also has an assoc to the destroying record
@@ -776,16 +753,19 @@ module RedisOrm
                 # it's covered in test/option_test in "should delete link to associated record when record was deleted" scenario
                 # for if class Album; has_one :photo, :as => :front_photo; has_many :photos; end
                 # end some photo from the album will be deleted w/o these checks only first has_one will be triggered
-                if @@associations[foreign_model].detect{|h| h[:type] == :belongs_to && h[:foreign_model] == model_name.singular.to_sym}
-                  $redis.del "#{foreign_model}:#{record.id}:#{model_name.singular}"
+                record_associations = record.get_associations
+                record_key_prefix = record.class.key_prefix
+
+                if record_associations.detect{|h| h[:type] == :belongs_to && h[:foreign_model] == model_name.singular.to_sym}
+                  RedisOrm.redis.del Keys.association(record_key_prefix, record.id, model_name.singular)
                 end
 
-                if @@associations[foreign_model].detect{|h| h[:type] == :has_one && h[:foreign_model] == model_name.singular.to_sym}
-                  $redis.del "#{foreign_model}:#{record.id}:#{model_name.singular}"
+                if record_associations.detect{|h| h[:type] == :has_one && h[:foreign_model] == model_name.singular.to_sym}
+                  RedisOrm.redis.del Keys.association(record_key_prefix, record.id, model_name.singular)
                 end
 
-                if @@associations[foreign_model].detect{|h| h[:type] == :has_many && h[:foreign_models] == model_name.plural.to_sym}
-                  $redis.zrem "#{foreign_model}:#{record.id}:#{model_name.plural}", @id
+                if record_associations.detect{|h| h[:type] == :has_many && h[:foreign_models] == model_name.plural.to_sym}
+                  RedisOrm.redis.zrem Keys.association(record_key_prefix, record.id, model_name.plural), @id
                 end
               end
             end
@@ -800,38 +780,200 @@ module RedisOrm
           end
         end
 
-        # remove all associated indices
-        @@indices[model_name.singular].each do |index|
-          prepared_index = _construct_prepared_index(index) # instance method not class one!
-
-          if index.options[:unique]
-            $redis.del(prepared_index)
-          else
-            $redis.zremrangebyscore(prepared_index, 0, Time.now.to_f)
-          end
+        # remove this record (and only this record) from its indices
+        _value_indices.each do |index|
+          _remove_from_index(_construct_prepared_index(index), index) # instance method not class one!
         end
+        reference_index_keys.each { |index, key| _remove_from_index(key, index) }
 
         true # if there were no errors just return true, so *if* conditions would work
       end
     end
-    
-  protected
-    def _construct_prepared_index(index)
-      index_name = if index.name.is_a?(Array) # TODO sort alphabetically
-        index.name.inject([model_name.singular]) do |sum, index_part|
-          sum += [index_part, self.instance_variable_get(:"@#{index_part}")]
-        end.join(':')          
-      else
-        [model_name.singular, index.name, self.instance_variable_get(:"@#{index.name}")].join(':')
+
+    # like *destroy*, but raises RecordNotDestroyed when a before_destroy callback halts
+    def destroy!
+      destroy || raise(RecordNotDestroyed.new("Failed to destroy the record: before_destroy threw :abort", self))
+    end
+
+    # -- called by HasManyProxy (public only because the proxy is another object) --
+
+    # +record+ was just added to this record's has_many +via+: make +record+ point back here
+    # (category.articles for article.categories, comment.user for user.comments).
+    # Going through +record+'s own association keeps its other links right, e.g. a comment
+    # that is moved to another user leaves the old user's list. An association is never
+    # its own inverse, so self-referential ones (user.friends) stay one-way.
+    def _add_backlink(record, via)
+      if (name = _inverse_has_many_name(record, except: via))
+        key = Keys.association(record.class.key_prefix, record.id, name)
+        record.public_send(name) << self unless RedisOrm.redis.zrank(key, @id)
+      elsif (name = _inverse_singular_name(record, [:belongs_to, :has_one]))
+        record.public_send("#{name}=", self) unless _same_record?(record.public_send(name), self)
       end
-      
-      index_name.downcase! if index.options[:case_insensitive]
-      index_name
+    end
+
+    # +record+ was just removed from this record's has_many +via+: drop its link back here
+    def _remove_backlink(record, via)
+      if (name = _inverse_has_many_name(record, except: via))
+        record.public_send(name).remove(self)
+      elsif (name = _inverse_singular_name(record, [:belongs_to, :has_one]))
+        record.public_send("#{name}=", nil) if _same_record?(record.public_send(name), self)
+      end
+    end
+
+    # removes this record from the value indices kept under +scope+ (e.g. "user:1:comments")
+    def _remove_index_entries(scope)
+      _value_indices.each { |index| _remove_from_index(_index_key(index, scope), index) }
+    end
+
+  protected
+    # runs inside the create callbacks: like in ActiveRecord, the id is assigned after before_create
+    def _create_record
+      @id = get_next_id
+      RedisOrm.redis.zadd Keys.ids(self.class.key_prefix), Time.now.to_f, @id
+      @persisted = true
+
+      self.created_at = Time.now if respond_to?(:created_at) && self.created_at.nil?
+      self.modified_at = Time.now if respond_to?(:modified_at)
+
+      _save_to_redis # main work done here
+      _save_new_indices
+      true
+    end
+
+    # runs inside the update callbacks, so changes made by before_update are stored and indexed too
+    def _update_record
+      self.modified_at = Time.now if respond_to?(:modified_at)
+
+      _check_indices_for_persisted # remove old indices if needed
+      _save_to_redis
+      _save_new_indices
+      true
+    end
+
+    # this record's key for +index+ within +scope+ ("user" or "user:1:comments");
+    # +overrides+ replaces current values (e.g. with previous ones)
+    def _index_key(index, scope, overrides = {})
+      pairs = Array(index.name).map do |part|
+        [part, overrides.fetch(part) { instance_variable_get(:"@#{part}") }]
+      end
+      Keys.index(scope, pairs, case_insensitive: index.options[:case_insensitive])
+    end
+
+    def _construct_prepared_index(index, overrides = {})
+      _index_key(index, self.class.key_prefix, overrides)
+    end
+
+    # "note:owner:1" holds ids of notes whose owner is user 1
+    def _reference_index_key(index, associated_record)
+      Keys.reference_index(self.class.key_prefix, index.name, associated_record.id,
+                           case_insensitive: index.options[:case_insensitive])
+    end
+
+    # adds this record's id to an index key: the only id for a unique index, one of many otherwise
+    def _add_to_index(key, index)
+      if index.options[:unique]
+        RedisOrm.redis.set(key, @id)
+      else
+        RedisOrm.redis.zadd(key, Time.now.to_f, @id)
+      end
+    end
+
+    # keeps the reference index of association +name+ (if it has one, e.g. "note:owner:<user id>")
+    # in step when the association changes from +old_record+ to +new_record+ (either may be nil)
+    def _update_reference_index(name, old_record, new_record)
+      get_indices.select { |index| index.options[:reference] && index.name == name }.each do |index|
+        _remove_from_index(_reference_index_key(index, old_record), index) if old_record
+        _add_to_index(_reference_index_key(index, new_record), index) if new_record
+      end
+    end
+
+    # removes this record's id from an index key without touching other records stored there
+    def _remove_from_index(key, index)
+      if index.options[:unique]
+        RedisOrm.redis.del(key) if RedisOrm.redis.get(key) == @id.to_s
+      else
+        RedisOrm.redis.zrem(key, @id)
+      end
+    end
+
+    # indices on own properties (reference indices are keyed by associated records instead)
+    def _value_indices
+      self.class.indices.reject { |index| index.options[:reference] }
+    end
+
+    # scopes of the has_many index keys kept by records this one belongs to, e.g. "user:1:comments"
+    def _associated_index_prefixes
+      self.class.associations.filter_map do |assoc|
+        next unless assoc[:type] == :belongs_to
+        owner = public_send(assoc[:options][:as] || assoc[:foreign_model])
+        Keys.association(owner.class.key_prefix, owner.id, model_name.plural) if owner
+      end
+    end
+
+    def _sortable_keys(prop, overrides = {})
+      [model_prop_ids(prop)] + self.class.indices.map do |index|
+        Keys.sortable(_construct_prepared_index(index, overrides), prop[:name])
+      end
+    end
+
+    # removes every sortable entry of this record, using +overrides+ (previous values) where given
+    def _remove_sortable_entries(overrides = {})
+      self.class.properties.select { |prop| prop[:options][:sortable] }.each do |prop|
+        value = overrides.fetch(prop[:name]) { instance_variable_get(:"@#{prop[:name]}") }
+        _sortable_keys(prop, overrides).each do |key|
+          if prop[:class].eql?("String")
+            RedisOrm.redis.lrem key, 0, Keys.sortable_member(value, @id)
+          else
+            RedisOrm.redis.zrem key, @id
+          end
+        end
+      end
+    end
+
+    def _insert_sorted(key, value, member)
+      position = find_position_to_insert(key, value)
+      position == 0 ? RedisOrm.redis.lpush(key, member) : RedisOrm.redis.linsert(key, "AFTER", position, member)
+    end
+
+    # name of the has_many on +record+ that points back to this model, e.g. :comments (or :replies with :as).
+    # +except+ is the association the link is made through: on the same model it isn't its own inverse
+    def _inverse_has_many_name(record, except: nil)
+      names = record.get_associations.filter_map do |h|
+        next unless h[:type] == :has_many && h[:foreign_models] == model_name.plural.to_sym
+        (h[:options][:as] || h[:foreign_models]).to_sym
+      end
+      names.delete(except.to_sym) if except && record.class == self.class
+      names.first
+    end
+
+    # name of the belongs_to/has_one on +record+ that points back to this model
+    def _inverse_singular_name(record, types)
+      assoc = record.get_associations.detect do |h|
+        types.include?(h[:type]) && h[:foreign_model] == model_name.singular.to_sym
+      end
+      assoc && (assoc[:options][:as] || assoc[:foreign_model]).to_sym
+    end
+
+    def _same_record?(a, b)
+      !a.nil? && !b.nil? && a.model_name.singular == b.model_name.singular && a.id.to_s == b.id.to_s
+    end
+
+    # drops the link that +record+ keeps back to this one, when this one stops pointing to +record+
+    def _unlink_from(record)
+      if (name = _inverse_has_many_name(record))
+        RedisOrm.redis.zrem(Keys.association(record.class.key_prefix, record.id, name), @id)
+        _remove_index_entries(Keys.association(record.class.key_prefix, record.id, model_name.plural))
+      elsif (name = _inverse_singular_name(record, [:belongs_to, :has_one]))
+        # only if it still points to us; going through the setter also cleans its reference index
+        if RedisOrm.redis.get(Keys.association(record.class.key_prefix, record.id, name)) == @id.to_s
+          record.public_send("#{name}=", nil)
+        end
+      end
     end
 
     def _check_mismatched_types_for_values
       # an exception should be raised before all saving procedures if wrong value type is specified (especcially true for Arrays and Hashes)
-      @@properties[model_name.singular].each do |prop|
+      self.class.properties.each do |prop|
         prop_value = self.send(prop[:name].to_sym)
         if prop_value && prop[:class] != prop_value.class.to_s && ['Array', 'Hash'].include?(prop[:class].to_s)
           raise TypeMismatchError 
@@ -840,159 +982,57 @@ module RedisOrm
     end
     
     def _check_indices_for_persisted
-      # check whether there's old indices exists and if yes - delete them
-      @@properties[model_name.singular].each do |prop|
-        # if there were no changes for current property skip it (indices remains the same)
-        next if ! self.send(:"#{prop[:name]}_changed?")
-        
-        prev_prop_value = public_send("#{prop[:name]}_change").first
-        prop_value = instance_variable_get(:"@#{prop[:name]}")
+      changed = self.class.properties.map { |prop| prop[:name] }.select { |name| public_send(:"#{name}_changed?") }
+      previous = changed.to_h { |name| [name, public_send(:"#{name}_change").first] }
 
-        # TODO DRY in destroy also
-        if prop[:options][:sortable]
-          if prop[:class].eql?("String")
-            $redis.lrem "#{model_name.singular}:#{prop[:name]}_ids", 1, "#{prev_prop_value}:#{@id}"
-            # remove id from every indexed property
-            @@indices[model_name.singular].each do |index|
-              $redis.lrem "#{_construct_prepared_index(index)}:#{prop[:name]}_ids", 1, "#{prop_value}:#{@id}"
-            end
-          else
-            $redis.zrem "#{model_name.singular}:#{prop[:name]}_ids", @id
-            # remove id from every indexed property
-            @@indices[model_name.singular].each do |index|
-              $redis.zrem "#{_construct_prepared_index(index)}:#{prop[:name]}_ids", @id
-            end
-          end
-        end
+      # drop every sortable entry stored under the old values; _save_to_redis adds them back with current ones
+      _remove_sortable_entries(previous)
 
-        indices = @@indices[model_name.singular].inject([]) do |sum, index|
-          if index.name.is_a?(Array)
-            if index.name.include?(prop[:name])
-              sum << index
-            else
-              sum
-            end
-          else
-            if index.name == prop[:name]
-              sum << index
-            else
-              sum
-            end
-          end
-        end
+      affected = _value_indices.select { |index| (Array(index.name) & changed).any? }
+      return if affected.empty?
 
-        if !indices.empty?
-          indices.each do |index|
-            if index.name.is_a?(Array)
-              keys_to_delete = if index.name.index(prop) == 0
-                $redis.keys "#{model_name.singular}:#{prop[:name]}#{prev_prop_value}*"
-              else
-                $redis.keys "#{model_name.singular}:*#{prop[:name]}:#{prev_prop_value}*"
-              end
+      # remove this record from index keys built from old values (other records sharing a value stay);
+      # _save_new_indices adds the new ones
+      affected.each { |index| _remove_from_index(_construct_prepared_index(index, previous), index) }
 
-              keys_to_delete.each{|key| $redis.del(key)}
-            else
-              key_to_delete = "#{model_name.singular}:#{prop[:name]}:#{prev_prop_value}"
-              $redis.del key_to_delete
-            end
-
-            # also we need to delete associated records *indices*
-            if !@@associations[model_name.singular].empty?
-              @@associations[model_name.singular].each do |assoc|
-                if :belongs_to == assoc[:type]
-                  # if association has :as option use it, otherwise use standard :foreign_model
-                  foreign_model_name = assoc[:options][:as] ? assoc[:options][:as].to_sym : assoc[:foreign_model].to_sym
-                  if !self.public_send(foreign_model_name).nil?
-                    if index.name.is_a?(Array)
-                      keys_to_delete = if index.name.index(prop) == 0
-                        $redis.keys "#{assoc[:foreign_model]}:#{self.public_send(assoc[:foreign_model]).id}:#{model_name.plural}:#{prop[:name]}#{prev_prop_value}*"
-                      else
-                        $redis.keys "#{assoc[:foreign_model]}:#{self.public_send(assoc[:foreign_model]).id}:#{model_name.plural}:*#{prop[:name]}:#{prev_prop_value}*"
-                      end
-
-                      keys_to_delete.each{|key| $redis.del(key)}
-                    else
-                      beginning_of_the_key = "#{assoc[:foreign_model]}:#{self.public_send(assoc[:foreign_model]).id}:#{model_name.plural}:#{prop[:name]}:"
-
-                      $redis.del(beginning_of_the_key + prev_prop_value.to_s)
-
-                      index.options[:unique] ? $redis.set((beginning_of_the_key + prop_value.to_s), @id) : $redis.zadd((beginning_of_the_key + prop_value.to_s), Time.now.to_f, @id)
-                    end
-                  end
-                end
-              end
-            end # deleting associated records *indices*
-          end
+      # same for indices kept by records this one belongs to, e.g. "user:1:comments:moderated:false"
+      _associated_index_prefixes.each do |prefix|
+        affected.each do |index|
+          _remove_from_index(_index_key(index, prefix, previous), index)
+          save_index_for_associated_record(index, self, prefix)
         end
       end
     end
 
-    # keys
+    # "sortable_user:name_ids"
     def model_prop_ids(prop)
-      "#{model_name.singular}:#{prop[:name]}_ids"
-    end
-
-    def model_ids
-      "#{model_name.singular}:_ids"
-    end
-
-    def __sortable_key(prop, index)
-      "#{_construct_prepared_index(index)}:#{prop[:name]}_ids"
+      Keys.sortable(self.class.key_prefix, prop[:name])
     end
 
     def _save_to_redis
-      @@properties[model_name.singular].each do |prop|
+      self.class.properties.each do |prop|
         prop_value = self.send(prop[:name].to_sym)
 
         if prop_value.nil? && !prop[:options][:default].nil?
           prop_value = prop[:options][:default]
         end
 
-        # cast prop_value to proper class
-        prop_value = case prop[:class]
-                     when /Time|DateTime/
-                       prop_value.to_s
-                     when 'Integer'
-                       prop_value.to_i
-                     when 'Float'
-                       prop_value.to_f
-                     when 'RedisOrm::Boolean'
-                       (prop_value == "false" || prop_value == false) ? 'false' : 'true'
-                     when /Array|Hash/
-                       prop_value.to_json
-                     else
-                       prop_value.to_s
-                     end
-
         #TODO put out of loop
-        $redis.hset(__redis_record_key, prop[:name].to_s, prop_value)
+        RedisOrm.redis.hset(__redis_record_key, prop[:name].to_s, Types.serialize(prop[:class], prop_value))
 
         set_expire_on_reference_key(__redis_record_key)
         
         # if some property need to be sortable add id of the record to the appropriate sorted set
+        # (the global one and one per index); old entries were removed before saving
         if prop[:options][:sortable]
-          property_value = instance_variable_get(:"@#{prop[:name]}").to_s
+          raw_value = instance_variable_get(:"@#{prop[:name]}")
           if prop[:class].eql?("String")
-            sortable_key = model_prop_ids(prop)
-            el_or_position_to_insert = find_position_to_insert(sortable_key, property_value)
-            el_or_position_to_insert == 0 ? $redis.lpush(sortable_key, "#{property_value}:#{@id}") : $redis.linsert(sortable_key, "AFTER", el_or_position_to_insert, "#{property_value}:#{@id}")
-            # add to every indexed property
-            @@indices[model_name.singular].each do |index|
-              sortable_key = __sortable_key(prop, index)
-              el_or_position_to_insert == 0 ? $redis.lpush(sortable_key, "#{property_value}:#{@id}") : $redis.linsert(sortable_key, "AFTER", el_or_position_to_insert, "#{property_value}:#{@id}")
-            end
+            member = Keys.sortable_member(raw_value, @id)
+            # each list has its own neighbours, so the insert position is looked up per list
+            _sortable_keys(prop).each { |key| _insert_sorted(key, raw_value.to_s, member) }
           else
-            score = case prop[:class]
-              when "Integer"; property_value.to_f
-              when "Float"; property_value.to_f
-              when "RedisOrm::Boolean"; (property_value == true ? 1.0 : 0.0)
-              when /Time|DateTime/; property_value.to_f
-            end
-            $redis.zadd model_prop_ids(prop), score, @id
-            # add to every indexed property
-            @@indices[model_name.singular].each do |index|
-              $redis.zadd __sortable_key(prop, index), score, @id
-            end
+            score = Types.score(prop[:class], raw_value)
+            _sortable_keys(prop).each { |key| RedisOrm.redis.zadd key, score, @id }
           end
         end
       end
@@ -1001,14 +1041,8 @@ module RedisOrm
     def _save_new_indices
       # save new indices (not *reference* onces (for example not these *belongs_to :note, :index => true*)) in order to sort by finders
       # city:name:Chicago => 1
-      @@indices[model_name.singular].reject{|index| index.options[:reference]}.each do |index|
-        prepared_index = _construct_prepared_index(index) # instance method not class one!
-
-        if index.options[:unique]
-          $redis.set(prepared_index, @id)
-        else
-          $redis.zadd(prepared_index, Time.now.to_f, @id)
-        end
+      _value_indices.each do |index|
+        _add_to_index(_construct_prepared_index(index), index)
       end
     end
   end

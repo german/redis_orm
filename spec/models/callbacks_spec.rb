@@ -5,7 +5,7 @@ describe "check callbacks" do
     user = User.create(first_name: "Robert", last_name: "Pirsig")
     expect($redis.zrank("users:sorted_by_rating", user.id)).to eq(0)
 
-    comment = Comment.create :text => "First!"
+    comment = Comment.create text: "First!"
     user.comments << comment
 
     u = User.first

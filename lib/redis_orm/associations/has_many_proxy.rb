@@ -3,22 +3,29 @@ module RedisOrm
     class HasManyProxy
       include HasManyHelper
       
-      def initialize(receiver_model_name, reciever_id, foreign_models, options)
+      # +receiver+ is the record that has many +foreign_models+ (user for user.comments)
+      def initialize(receiver, foreign_models, options)
         @records = []
-        @reciever_model_name = receiver_model_name.to_s.downcase
-        @reciever_id = reciever_id
+        @receiver_instance = receiver
+        @reciever_model_name = receiver.model_name.singular # to match association declarations
+        @reciever_id = receiver.id
+        @receiver_key_prefix = receiver.class.key_prefix
         @foreign_models = foreign_models
         @options = options
         @fetched = false
       end
 
-      def receiver_instance
-        @receiver_instance ||= @reciever_model_name.camelize.constantize.find(@reciever_id)
+      attr_reader :receiver_instance
+
+      # the associated model (Comment for user.comments), found even if it's inside a module
+      def target_class
+        @target_class ||= RedisOrm::Base.model_for(@foreign_models.to_s.singularize) ||
+                          @foreign_models.to_s.singularize.camelize.constantize
       end
       
       def fetch
-        ids = $redis.zrevrangebyscore __key__, Time.now.to_f, 0
-        @records = @foreign_models.to_s.singularize.camelize.constantize.find(ids)
+        ids = RedisOrm.redis.zrevrangebyscore __key__, Time.now.to_f, 0
+        @records = target_class.find(ids)
         @fetched = true
       end
 
@@ -34,54 +41,46 @@ module RedisOrm
 
       # user = User.find(1)
       # user.avatars << Avatar.find(23) => user:1:avatars => [23]
+      #
+      # also links each record back to the receiver (avatar.user, or category.articles for
+      # article.categories), with or without :as
       def <<(new_records)
         new_records.to_a.each do |record|
-          $redis.zadd(__key__, Time.now.to_f, record.id)
-
+          RedisOrm.redis.zadd(__key__, Time.now.to_f, record.id)
           receiver_instance.set_expire_on_reference_key(__key__)
-          
+
           record.get_indices.each do |index|
-            prefix = [@reciever_model_name, @reciever_id, record.model_name.plural]
-            save_index_for_associated_record(index, record, prefix)
+            save_index_for_associated_record(index, record, index_scope)
           end
 
-          if !@options[:as]
-            record_associations = record.get_associations
-
-            # article.comments << [comment1, comment2] 
-            # iterate through the array of comments and create backlink
-            # check whether *record* object has *has_many* declaration and TODO it states *self.model_name* in plural and there is no record yet from the *record*'s side (in order not to provoke recursion)                    
-            if has_many_assoc = record_associations.detect{|h| h[:type] == :has_many && h[:foreign_models] == @reciever_model_name.pluralize.to_sym}
-              pluralized_reciever_model_name = if has_many_assoc[:options][:as]
-                has_many_assoc[:options][:as].pluralize
-              else
-                @reciever_model_name.pluralize
-              end
-
-              reference_key = "#{record.model_name.singular}:#{record.id}:#{pluralized_reciever_model_name}"
-              
-              if !$redis.zrank(reference_key, @reciever_id)
-                $redis.zadd(reference_key, Time.now.to_f, @reciever_id)
-                receiver_instance.set_expire_on_reference_key(reference_key)
-              end
-            # check whether *record* object has *has_one* declaration and TODO it states *self.model_name* and there is no record yet from the *record*'s side (in order not to provoke recursion)
-            elsif has_one_assoc = record_associations.detect{|h| [:has_one, :belongs_to].include?(h[:type]) && h[:foreign_model] == @reciever_model_name.to_sym}
-              reciever_model_name = if has_one_assoc[:options][:as]
-                has_one_assoc[:options][:as].to_sym
-              else
-                @reciever_model_name
-              end
-              if record.public_send(reciever_model_name).nil?
-                key = "#{record.model_name.singular}:#{record.id}:#{reciever_model_name}"
-                $redis.set(key, @reciever_id)
-                receiver_instance.set_expire_on_reference_key(key)
-              end
-            end
-          end
+          receiver_instance._add_backlink(record, association_name)
         end
-        
+        @fetched = false
+
         # return *self* here so calls could be chained
         self
+      end
+
+      # takes +record+ out of the list and drops its link back to the receiver;
+      # the record itself stays
+      def remove(record)
+        return self unless RedisOrm.redis.zrank(__key__, record.id)
+
+        RedisOrm.redis.zrem(__key__, record.id)
+        record._remove_index_entries(index_scope)
+        # the membership check above ends the recursion for many-to-many links
+        receiver_instance._remove_backlink(record, association_name)
+        @fetched = false
+        self
+      end
+
+      # what *user.comments = [...]* does: records no longer in the list are removed (and unlinked),
+      # then all of +records+ are added, like with <<
+      def replace(records)
+        records = records.to_a
+        kept_ids = records.map { |record| record.id.to_s }
+        to_a.reject { |record| kept_ids.include?(record.id.to_s) }.each { |record| remove(record) }
+        self << records
       end
 
       def all(options = {})
@@ -95,7 +94,7 @@ module RedisOrm
           prepared_index = if options[:conditions] && options[:conditions].is_a?(Hash)
             properties = options[:conditions].collect{|key, value| key}
 
-            index = @foreign_models.to_s.singularize.camelize.constantize.find_indices(properties, :first => true)
+            index = target_class.find_indices(properties, :first => true)
 
             raise NotIndexFound if !index
 
@@ -109,15 +108,15 @@ module RedisOrm
           # to DRY things up I use here check for index but *else* branch also imply that the index might have be used
           # since *prepared_index* vary whether options[:conditions] are present or not
           if index && index.options[:unique]
-            id = $redis.get prepared_index
-            @records << @foreign_models.to_s.singularize.camelize.constantize.find(id)
+            id = RedisOrm.redis.get prepared_index
+            @records << target_class.find(id)
           else
             ids = if options[:order].to_s == 'desc'
-              $redis.zrevrangebyscore(prepared_index, Time.now.to_f, 0, limit: limit)
+              RedisOrm.redis.zrevrangebyscore(prepared_index, Time.now.to_f, 0, limit: limit)
             else
-              $redis.zrangebyscore(prepared_index, 0, Time.now.to_f, limit: limit)
+              RedisOrm.redis.zrangebyscore(prepared_index, 0, Time.now.to_f, limit: limit)
             end
-            arr = @foreign_models.to_s.singularize.camelize.constantize.find(ids)
+            arr = target_class.find(ids)
             @records += arr
           end
           @fetched = true
@@ -130,10 +129,10 @@ module RedisOrm
 
       def find(token = nil, options = {})
         if token.is_a?(String) || token.is_a?(Integer)
-          record_id = $redis.zrank(__key__, token.to_i)
+          record_id = RedisOrm.redis.zrank(__key__, token.to_i)
           if record_id
             @fetched = true
-            @records = @foreign_models.to_s.singularize.camelize.constantize.find(token)
+            @records = target_class.find(token)
           else
             nil
           end
@@ -147,44 +146,51 @@ module RedisOrm
         end
       end
 
+      # removes the record with +id+, see #remove
       def delete(id)
-        $redis.zrem(__key__, id.to_i)
+        record = target_class.find(id)
+        record ? remove(record) : RedisOrm.redis.zrem(__key__, id.to_i)
       end
 
       def count
-        $redis.zcard __key__
+        RedisOrm.redis.zcard __key__
       end
 
+      # everything else goes to the fetched records (an Array)
       def method_missing(method_name, *args, &block)
+        return super unless Array.method_defined?(method_name)
+
         fetch if !@fetched
-        @records.send(method_name, *args, &block)        
+        @records.public_send(method_name, *args, &block)
+      end
+
+      def respond_to_missing?(method_name, include_private = false)
+        Array.method_defined?(method_name) || super
       end
 
       protected
 
+        # the receiver's association these records are listed under (:comments, or :replies with :as)
+        def association_name
+          ((@options && @options[:as]) || @foreign_models).to_sym
+        end
+
+        # where the receiver keeps index entries of its records, e.g. "user:1:comments"
+        def index_scope
+          Keys.association(@receiver_key_prefix, @reciever_id, target_class.model_name.plural)
+        end
+
         # helper method
         def __key__
-          (@options && @options[:as]) ? "#{@reciever_model_name}:#{@reciever_id}:#{@options[:as]}" : "#{@reciever_model_name}:#{@reciever_id}:#{@foreign_models}"
+          Keys.association(@receiver_key_prefix, @reciever_id, association_name)
         end
 
         # "article:1:comments:moderated:true"
         def construct_prepared_index(index, conditions_hash)
-          prepared_index = [@reciever_model_name, @reciever_id, @foreign_models].join(':')
-          
-          # in order not to depend on order of keys in *:conditions* hash we rather interate over the index itself and find corresponding values in *:conditions* hash
-          if index.name.is_a?(Array)
-            index.name.each do |key|
-              # raise if User.find_by_firstname_and_castname => there's no *castname* in User's properties
-              #raise ArgumentsMismatch if !@@properties[model_name].detect{|p| p[:name] == key.to_sym} # TODO
-              prepared_index += ":#{key}:#{conditions_hash[key]}"
-            end
-          else
-            prepared_index += ":#{index.name}:#{conditions_hash[index.name]}"
-          end
-
-          prepared_index.downcase! if index.options[:case_insensitive]
-
-          prepared_index
+          # in order not to depend on order of keys in *:conditions* hash we rather interate over the index itself
+          # and find corresponding values in *:conditions* hash
+          pairs = Array(index.name).map { |key| [key, conditions_hash[key]] }
+          Keys.index(index_scope, pairs, case_insensitive: index.options[:case_insensitive])
         end
     end
   end

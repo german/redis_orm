@@ -174,9 +174,9 @@ describe "check basic functionality" do
       a.save
     }.to change(ArticleWithComments, :count).by(1)
     
+    # Hash properties have string keys (they're stored as JSON), even when the :default uses symbols
     saved_article = ArticleWithComments.last
-    h = {'1': 0, '2': 0, '3': 0, '4': 0, '5': 0}
-    expect(saved_article.rates).to eq({'1': 0, '2': 0, '3': 0, '4': 0, '5': 0})
+    expect(saved_article.rates).to eql({'1' => 0, '2' => 0, '3' => 0, '4' => 0, '5' => 0})
   end
   
   it "should store hash in the property correctly" do
