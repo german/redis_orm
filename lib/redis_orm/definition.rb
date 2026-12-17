@@ -106,12 +106,36 @@ module RedisOrm
         end
       end
 
-      def expire(seconds, options = {})
+      # TTL of every record (and its association keys): *expire 15.minutes*, or in seconds.
+      # A time (*expire 15.minutes.from_now*) is evaluated once, when the class loads, so it's read
+      # as the time left then; prefer the duration.
+      def expire(ttl, options = {})
+        seconds = ttl_seconds(ttl, "expire")
+        if ttl_time?(ttl)
+          RedisOrm.logger.warn("#{name}: expire with a time (e.g. 15.minutes.from_now) is read as the time " \
+                               "left when the class is loaded; give the duration instead, e.g. expire 15.minutes")
+        end
         @expire_settings = {seconds: seconds, options: options}
       end
 
       def use_uuid_as_id
         @use_uuid_as_id = true
+      end
+
+      private
+
+      # seconds to live given a duration (15.minutes), seconds (Integer or numeric String),
+      # or the time to expire at (15.minutes.from_now, a Date); raises ArgumentError unless positive
+      def ttl_seconds(ttl, option)
+        seconds = ttl_time?(ttl) ? (ttl.to_time - Time.now).ceil : ttl.to_i
+        raise ArgumentError, "#{option} must be a positive duration or a future time, got #{ttl.inspect}" unless seconds.positive?
+
+        seconds
+      end
+
+      # (a TimeWithZone counts as a Time)
+      def ttl_time?(ttl)
+        ttl.is_a?(Time) || ttl.is_a?(Date) # DateTime is a Date
       end
     end
   end

@@ -20,7 +20,7 @@ module RedisOrm
         expire_in = options[:expire_in] || options["expire_in"]
         obj = new(options.except(:expire_in, "expire_in"), nil, false)
         # set in the save's own MULTI, so the record never exists without it
-        obj.instance_variable_set(:@_expire_in, expire_in.to_i) if !expire_in.blank?
+        obj.instance_variable_set(:@_expire_in, ttl_seconds(expire_in, "expire_in")) if !expire_in.blank?
         saved = begin
           yield(obj)
         ensure

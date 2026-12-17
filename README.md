@@ -105,28 +105,33 @@ Following options are available in property declaration:
 
 ## Expiring record after certain period of time
 
-You could expire record stored in Redis by specifying TTL in seconds invoking *expire* method of the class like this:
+You could expire record stored in Redis by specifying its TTL (a duration, or seconds) invoking *expire* method of the class like this:
 
 ```ruby
 class PhantomUser < RedisOrm::Base
   property :name, String
   property :persist, RedisOrm::Boolean, :default => true
 
-  expire 15.minutes.from_now
+  expire 15.minutes
 end
 ```
 
 Also you could specify a condition when *expire* would be set on record's key:
 
 ```ruby
-  expire 15.minutes.from_now, :if => Proc.new {|r| !r.persist?}
+  expire 15.minutes, :if => Proc.new {|r| !r.persist?}
 ```
 
-Also you could override class method *expire* by using *expire_in* key when saving object:
+(It used to be written `expire 15.minutes.from_now`, which is still read as 15 minutes, with a warning: the time is taken once, when the class is loaded.)
+
+Also you could override class method *expire* by using *expire_in* key when creating object, with a duration (or seconds) or the time the record should expire at:
 
 ```ruby
-ExpireUser.create :name => "Ghost record", :expire_in => 50.minutes.from_now
+ExpireUser.create :name => "Ghost record", :expire_in => 50.minutes
+ExpireUser.create :name => "Ghost record", :expire_in => Date.tomorrow
 ```
+
+A TTL that isn't positive (0, or a time that has passed) raises ArgumentError.
 
 ## Searching records by the value
 
