@@ -51,12 +51,18 @@ rspec
 
 ## Setting up a connection to the redis server
 
-If you are using Rails you should initialize redis and set up global $redis variable in *config/initializers/redis.rb* file:
+Give RedisOrm a connection before using any model, e.g. in *config/initializers/redis_orm.rb* in a Rails app:
 
 ```ruby
 require 'redis'
-$redis = Redis.new(:host => 'localhost', :port => 6379)
+
+RedisOrm.configure do |config|
+  config.redis = Redis.new(:host => 'localhost', :port => 6379)
+  config.logger = Rails.logger # optional, warnings go to $stderr by default
+end
 ```
+
+Apps that set the global `$redis` variable instead keep working: RedisOrm falls back to it when `RedisOrm.redis` wasn't set.
 
 ## Defining a model and specifing properties
 
@@ -85,7 +91,7 @@ Supported property types:
 *  **Time** or **DateTime**
 
 *  **Array** or **Hash**
-  RedisOrm automatically will handle serializing/deserializing arrays and hashes into strings using Marshal class 
+  RedisOrm automatically will handle serializing/deserializing arrays and hashes into strings using JSON. Since JSON has no symbols, a Hash property always has string keys: `{stars: 5}` (also as a :default) becomes `{"stars" => 5}` as soon as it's assigned, so a record looks the same before and after it's reloaded
   
 Following options are available in property declaration:
 
@@ -384,7 +390,14 @@ cat2.articles # => [article]
 cat3.articles # => [article]
 ```
 
-Backlinks are automatically created.
+Backlinks are automatically created, both with *<<* and with *=*. Assigning replaces the list: records that are left out are unlinked from both sides (the records themselves stay), and *remove* takes out a single record:
+
+```ruby
+article.categories = [cat1]    # cat2.articles # => []
+article.categories.remove(cat1) # cat1.articles # => []
+```
+
+Adding a record that belongs to someone else moves it: after *user2.comments << comment* the comment is gone from *user1.comments* and *comment.user* is *user2*.
 
 ### Self-referencing association
 
@@ -406,7 +419,7 @@ friend1.friends # => []
 friend2.friends # => []
 ```
 
-As an exception if *:as* option for the association is provided the backlinks aren't created.
+An association is never its own inverse, so self-referencing ones are one-way: *me.friends << friend1* leaves *friend1.friends* alone. Other inverses are still linked, with or without *:as*: given *has_many :comments, :as => :replies* and *belongs_to :comment, :as => :reply_to*, *parent.replies << reply* sets *reply.reply_to* to *parent*.
 
 ### Polymorphic associations
 
@@ -481,6 +494,21 @@ You could clear/reset associations by assigning appropriately nil/[] to it:
 
 For more examples please check test/associations_test.rb and test/polymorphic_test.rb
 
+## Redis keys
+
+A model's records, indices and associations are stored under keys starting with its key prefix, the model name by default: `user:1`, `user:ids`, `user:first_name:Robert`, `user:1:comments`. RedisOrm::Keys lists every key format.
+
+Two models whose names give the same prefix (`Admin::User` and `AdminUser` are both `admin_user`) would mix their records, so defining the second one raises RedisOrm::Error. Give one of them its own prefix:
+
+```ruby
+class AdminUser < RedisOrm::Base
+  self.key_prefix = "admin_user_account"
+  property :name, String
+end
+```
+
+Changing the prefix of a model that already has records doesn't move them: they stay under the old keys.
+
 ## Validation
 
 RedisOrm includes ActiveModel::Validations. So all well-known validation callbacks are already in. An excerpt from test/validations_test.rb:
@@ -497,18 +525,21 @@ end
 
 ## Callbacks
 
-RedisOrm provides 6 standard callbacks:
+RedisOrm uses ActiveModel::Callbacks for save, create, update and destroy:
 
 ```ruby
-after_save :callback
 before_save :callback
+after_save :callback
+around_save :callback
+before_create :callback   # the id is not assigned yet, as in ActiveRecord
 after_create :callback
-before_create :callback
-after_destroy :callback
+before_update :callback
+after_update :callback
 before_destroy :callback
+after_destroy :callback
 ```
 
-They are implemented differently than in ActiveModel though work as expected:
+Blocks and conditions work too (`after_save :notify, if: :published?`). A before_* callback can stop the operation with `throw :abort`: #save then returns false (after_save callbacks don't run) and #destroy returns false. Errors raised in callbacks are not rescued. For example:
 
 ```ruby
 class Comment < RedisOrm::Base
@@ -529,6 +560,10 @@ end
 When saving object standard ActiveModel's #valid? method is invoked at first. Then appropriate callbacks are run. Then new Hash in Redis is created with keys/values equal to the properties/values of the saving object. 
 
 The object's id is stored in "model_name:ids" sorted set with Time.now.to_f as a score. So records are ordered by created_at time by default. Then record's indices are created/updated.
+
+#save and .create return false / an unsaved record when validations fail or a before_* callback throws :abort. #save! and .create! raise RedisOrm::RecordInvalid (with #record) or RedisOrm::RecordNotSaved instead, and #destroy! raises RedisOrm::RecordNotDestroyed. All errors inherit from RedisOrm::Error.
+
+Values in Redis that can't be read as their property's type (e.g. a malformed date) are replaced by a default and reported through RedisOrm.logger, which logs warnings to $stderr unless you set it, e.g. `RedisOrm.logger = Rails.logger`.
 
 ## Dirty
 

@@ -21,7 +21,8 @@ RSpec.configure do |config|
 
   config.before(:all) do
     begin
-      $redis = Redis.new(:host => 'localhost')
+      # $redis stays for the specs' own assertions on raw keys
+      RedisOrm.redis = $redis = Redis.new(:host => 'localhost')
     rescue => e
       puts 'Unable to create connection to the redis server: ' + e.message.inspect
     end
