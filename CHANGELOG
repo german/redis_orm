@@ -7,6 +7,7 @@ UPGRADING
 * errors are no longer swallowed: every error inherits RedisOrm::Error
 * two models whose key prefixes clash (Admin::User and AdminUser) raise when loaded; set `self.key_prefix = "..."` on one of them
 * `has_many=` replaces the list and unlinks the records it drops, with or without :as
+* `expire` and `expire_in` raise ArgumentError for a TTL that isn't positive; prefer `expire 15.minutes` to `expire 15.minutes.from_now` (still read as 15 minutes, with a warning)
 FEATURES
 * RedisOrm.configure { |config| config.redis = ...; config.logger = ... } instead of the $redis global (still used if set)
 * callbacks are ActiveModel::Callbacks (before/after/around save, create, update, destroy; halt with throw :abort)
@@ -24,6 +25,7 @@ BUGS
 * has_one with :as links back too (unless its model has another association to the same model)
 * two models with dependent: :destroy on each other no longer destroy each other until the stack overflows
 * create(expire_in: ...) sets the TTL in the same MULTI/EXEC as the record, so it can't be left without one
+* `expire 15.minutes.from_now` and `expire_in: 50.minutes.from_now` no longer set a TTL of decades (the time's Unix timestamp, read as seconds): a time is the moment to expire at
 
 v0.7 [03-05-2013]
 FEATURES
