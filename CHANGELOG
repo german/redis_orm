@@ -12,6 +12,7 @@ FEATURES
 * callbacks are ActiveModel::Callbacks (before/after/around save, create, update, destroy; halt with throw :abort)
 * save!, create!, destroy! with RecordInvalid, RecordNotSaved, RecordNotDestroyed
 * a save or destroy is sent in one MULTI/EXEC, and all properties in one HSET
+* increment!/decrement! add to Integer and Float properties atomically in Redis (HINCRBY)
 * has_many#remove; << and = keep both sides of an association in step, polymorphic belongs_to included
 * uuid ids come from SecureRandom (random, so nothing to do after forking)
 BUGS
@@ -19,7 +20,8 @@ BUGS
 * sorting by Time, DateTime, Boolean and negative numbers; String values containing ":"
 * :offset without :limit was ignored; limit: 0 returned everything for String sorts; find(:last) ignored a property order
 * indices and links left behind by updates and destroy, including :as and polymorphic links
-* has_many for models inside a module
+* has_many for models inside a module; links back between models inside a module, and polymorphic links to them
+* has_one with :as links back too (unless its model has another association to the same model)
 
 v0.7 [03-05-2013]
 FEATURES

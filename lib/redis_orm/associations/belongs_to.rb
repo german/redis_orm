@@ -29,11 +29,11 @@ module RedisOrm
           if options[:polymorphic]
             model_type = RedisOrm.redis.get(Keys.polymorphic_type(self.class.key_prefix, @id, foreign_model_name))
             if model_type
-              model_type.to_s.camelize.constantize.find(RedisOrm.redis.get(Keys.polymorphic_id(self.class.key_prefix, @id, foreign_model_name)))
+              (RedisOrm::Base.model_for(model_type) || model_type.to_s.camelize.constantize).find(RedisOrm.redis.get(Keys.polymorphic_id(self.class.key_prefix, @id, foreign_model_name)))
             end
           else
             # find model even if it's in some module
-            model = RedisOrm::Base.model_for(foreign_model) || foreign_model.to_s.camelize.constantize
+            model = RedisOrm::Base.model_for(foreign_model, self.class) || foreign_model.to_s.camelize.constantize
             model.find(RedisOrm.redis.get(key))
           end
         end
@@ -50,7 +50,7 @@ module RedisOrm
           key = Keys.association(self.class.key_prefix, id, foreign_model_name)
 
           # find model even if it's in some module
-          full_model_scope = RedisOrm::Base.model_for(foreign_model)
+          full_model_scope = RedisOrm::Base.model_for(foreign_model, self.class)
 
           if options[:polymorphic]
             if assoc_with_record.nil?

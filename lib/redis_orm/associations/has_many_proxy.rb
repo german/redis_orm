@@ -17,7 +17,7 @@ module RedisOrm
 
       # the associated model (Comment for user.comments), found even if it's inside a module
       def target_class
-        @target_class ||= RedisOrm::Base.model_for(@foreign_models.to_s.singularize) ||
+        @target_class ||= RedisOrm::Base.model_for(@foreign_models.to_s.singularize, @receiver_instance.class) ||
                           @foreign_models.to_s.singularize.camelize.constantize
       end
       

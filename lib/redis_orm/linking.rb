@@ -39,11 +39,8 @@ module RedisOrm
     def _inverse_associations(record)
       record.get_associations.filter_map do |assoc|
         options = assoc[:options]
-        points_here = if assoc[:type] == :has_many
-          assoc[:foreign_models] == model_name.plural.to_sym
-        else
-          options[:polymorphic] || assoc[:foreign_model] == model_name.singular.to_sym
-        end
+        # compared as classes, so that models inside a module match too (:board is Epsilon::Board)
+        points_here = options[:polymorphic] || record.class.association_target(assoc) == self.class
         next unless points_here
 
         name = (options[:as] || assoc[:foreign_models] || assoc[:foreign_model]).to_sym
@@ -60,10 +57,23 @@ module RedisOrm
     end
 
     # the first association of +types+ (:belongs_to, :has_one) on +record+ that points back to this model;
-    # one naming this model wins over a polymorphic one
-    def _inverse_singular(record, types)
+    # one naming this model wins over a polymorphic one. +except+ is the association the link is made
+    # through: on the same model it isn't its own inverse
+    def _inverse_singular(record, types, except: nil)
       candidates = _inverse_associations(record).select { |inverse| types.include?(inverse.type) }
+      candidates.reject! { |inverse| inverse.name == except.to_sym } if except && record.class == self.class
       candidates.reject(&:polymorphic).first || candidates.first
+    end
+
+    # whether another association of this model points to the same model as association +name+
+    # (Album's has_one :photo, as: :front_photo and has_many :photos): then the other model's single
+    # link back (photo.album) can't tell which one it belongs to
+    def _shares_target?(name)
+      own = self.class.associations.detect { |assoc| self.class.association_name(assoc) == name.to_sym }
+      target = self.class.association_target(own)
+      self.class.associations.any? do |assoc|
+        !assoc.equal?(own) && !assoc[:options][:polymorphic] && self.class.association_target(assoc) == target
+      end
     end
 
     def _inverse_singular_name(record, types)

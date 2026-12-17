@@ -409,6 +409,7 @@ describe "bug fixes" do
         Epsilon.const_set(:Task, Class.new(RedisOrm::Base)).class_eval do
           property :done, RedisOrm::Boolean, default: false
           index :done
+          belongs_to :board # Epsilon::Board, whose singular model name is "epsilon_board"
         end
         Epsilon.const_set(:Board, Class.new(RedisOrm::Base)).class_eval do
           property :name, String
@@ -434,6 +435,89 @@ describe "bug fixes" do
 
       expect(board.tasks.find(:all, conditions: {done: true})).to eq([done])
       expect(board.tasks.find(:all, conditions: {done: false})).to eq([todo])
+    end
+
+    it "links both sides from either one" do
+      board = Epsilon::Board.create(name: "board")
+      pushed = Epsilon::Task.create
+      assigned = Epsilon::Task.create
+
+      board.tasks << pushed
+      assigned.board = board
+
+      expect(Epsilon::Task.find(pushed.id).board).to eq(board)
+      expect(board.tasks.map(&:id)).to match_array([pushed.id, assigned.id])
+    end
+
+    it "unlinks the records of a destroyed one" do
+      board = Epsilon::Board.create(name: "board")
+      task = Epsilon::Task.create
+      task.board = board # (writes the link from the task side)
+      expect($redis.exists?("epsilon_task:#{task.id}:board")).to be(true)
+
+      board.destroy
+
+      expect($redis.exists?("epsilon_task:#{task.id}:board")).to be(false)
+    end
+
+    it "reads back a polymorphic link to it" do
+      board = Epsilon::Board.create(name: "board")
+      item = CatalogItem.create(title: "item")
+
+      item.resource = board
+
+      expect(CatalogItem.find(item.id).resource).to eq(board)
+    end
+  end
+
+  describe "has_one with :as" do
+    before(:all) do
+      unless defined?(Landlord)
+        Object.const_set(:Landlord, Class.new(RedisOrm::Base)).class_eval do
+          property :name, String
+          has_one :flat, as: :residence
+        end
+        Object.const_set(:Flat, Class.new(RedisOrm::Base)).class_eval do
+          property :address, String
+          belongs_to :landlord
+        end
+      end
+    end
+
+    it "links back, and unlinks the record it replaces" do
+      landlord = Landlord.create(name: "owner")
+      old_flat = Flat.create(address: "old")
+      new_flat = Flat.create(address: "new")
+
+      landlord.residence = old_flat
+      expect(Flat.find(old_flat.id).landlord).to eq(landlord)
+
+      landlord.residence = new_flat
+      expect(Flat.find(new_flat.id).landlord).to eq(landlord)
+      expect($redis.exists?("flat:#{old_flat.id}:landlord")).to be(false)
+
+      landlord.residence = nil
+      expect($redis.exists?("flat:#{new_flat.id}:landlord")).to be(false)
+    end
+
+    it "leaves the link alone when the model has another association to the same model" do
+      # Album has_one :photo, as: :front_photo and has_many :photos: photo.album belongs to the has_many
+      album = Album.create(title: "album")
+      photo = Photo.create(image: "front.jpg")
+
+      album.front_photo = photo
+
+      expect(Photo.find(photo.id).album).to be_nil
+      expect(album.photos.count).to eq(0)
+    end
+
+    it "is one-way when it points to its own model" do
+      first = Message.create(text: "first")
+      reply = Message.create(text: "reply")
+
+      reply.replay_to = first
+
+      expect(Message.find(first.id).replay_to).to be_nil
     end
   end
 
