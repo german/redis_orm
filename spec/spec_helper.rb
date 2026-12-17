@@ -2,7 +2,7 @@ require 'rails/all'
 require 'rspec'
 require_relative '../lib/redis_orm'
 
-$: << File.dirname(File.expand_path(__FILE__)) + '/../lib/'
+$: << (File.dirname(File.expand_path(__FILE__)) + '/../lib/')
 
 module RedisOrmRails
   class Application < ::Rails::Application

@@ -1,23 +1,29 @@
+require_relative "lib/redis_orm/version"
+
 Gem::Specification.new do |s|
   s.name = "redis_orm"
-  s.version = "0.9"
+  s.version = RedisOrm::VERSION
   s.authors = ["Dmitrii Samoilov"]
-  s.date = "2024-07-19"
-  s.description = "ORM for Redis (advanced key-value storage) with ActiveRecord API"
   s.email = "germaninthetown@gmail.com"
-  s.extra_rdoc_files = ["CHANGELOG", "LICENSE", "README.md", "TODO", "lib/rails/generators/redis_orm/model/model_generator.rb", "lib/rails/generators/redis_orm/model/templates/model.rb.erb", "lib/redis_orm.rb", "lib/redis_orm/active_model_behavior.rb", "lib/redis_orm/associations/belongs_to.rb", "lib/redis_orm/associations/has_many.rb", "lib/redis_orm/associations/has_many_helper.rb", "lib/redis_orm/associations/has_many_proxy.rb", "lib/redis_orm/associations/has_one.rb", "lib/redis_orm/redis_orm.rb", "lib/redis_orm/utils.rb"]
+  s.summary = "ORM for Redis (advanced key-value storage) with ActiveRecord API"
+  s.description = "Models stored in Redis hashes, with ActiveModel validations, callbacks and dirty tracking, " \
+                  "indices, sortable properties, and belongs_to/has_one/has_many associations."
   s.license = 'MIT'
   s.homepage = "https://github.com/german/redis_orm"
-  s.rdoc_options = ["--line-numbers", "--inline-source", "--title", "Redis_orm", "--main", "README.md"]
-  s.require_paths = ["lib"]
-  s.rubyforge_project = "redis_orm"
-  s.summary = "ORM for Redis (advanced key-value storage) with ActiveRecord API"
+  s.metadata = {
+    "source_code_uri" => "https://github.com/german/redis_orm",
+    "changelog_uri" => "https://github.com/german/redis_orm/blob/master/CHANGELOG",
+    "rubygems_mfa_required" => "true"
+  }
 
-  s.add_runtime_dependency(%q<activesupport>, ["> 7.2"])
-  s.add_runtime_dependency(%q<activemodel>, ["> 7.2"])
-  s.add_runtime_dependency(%q<redis>, [">= 4.2.5"])
-  s.add_runtime_dependency(%q<uuid>, [">= 2.3.2"])
-  s.add_development_dependency(%q<rspec>, [">= 3.10"])
-  s.add_development_dependency(%q<rspec-rails>, [">= 4"])
-  s.add_development_dependency(%q<ammeter>, [">= 1.1"])
+  s.required_ruby_version = ">= 3.2"
+  s.files = Dir["lib/**/*.{rb,erb}", "README.md", "LICENSE", "CHANGELOG"]
+  s.require_paths = ["lib"]
+  s.extra_rdoc_files = ["README.md", "LICENSE", "CHANGELOG"]
+  s.rdoc_options = ["--line-numbers", "--title", "RedisOrm", "--main", "README.md"]
+
+  s.add_dependency "activemodel", ">= 7.2"
+  s.add_dependency "activesupport", ">= 7.2"
+  # transactions and pipelines take a block argument (redis-rb 5 API)
+  s.add_dependency "redis", ">= 5.0"
 end

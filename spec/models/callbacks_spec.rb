@@ -17,7 +17,7 @@ describe "check callbacks" do
   end
 
   it "should fire before_create/before_destroy callbacks" do
-    c = CutoutAggregator.create
+    CutoutAggregator.create
     expect(CutoutAggregator.count).to eq(1)
 
     Cutout.create filename: "1.jpg"

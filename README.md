@@ -38,16 +38,12 @@ gem install redis_orm
 or edge version:
 
 ```sh
-git clone git://github.com/german/redis_orm.git
+git clone https://github.com/german/redis_orm.git
 cd redis_orm
 bundle install
 ```
 
-To run the tests you should have redis installed already. Please check [Redis download/installation page](http://redis.io/download).
-
-```sh
-rspec
-```
+To run the tests you need a Redis server on localhost, see the Tests section below.
 
 ## Setting up a connection to the redis server
 
@@ -103,7 +99,9 @@ Following options are available in property declaration:
 
     if *true* is specified then you could sort records by this property later
 
-*Note* that when you're using :sortable option redis_orm maintains one additional list per attribute. Also note that the #create method could be 3 times slower in some cases (this will be improved in future releases), while the #find performance is basically the same (see the "benchmarks/sortable_benchmark.rb").
+*Note* that when you're using :sortable option redis_orm maintains one additional sorted set per attribute (and one per index). Numbers, times and booleans are scored by their value. Strings all get score 0 and are ordered by their bytes, so the order is case-sensitive ("Zed" comes before "abe").
+
+*Upgrading:* versions before 1.0 kept sortable String properties in lists. After upgrading, run `Model.rebuild_sortable_indices!` once for each model with a sortable String property; until then saving such a model raises Redis' WRONGTYPE error (the record itself is still saved, without its sort entry).
 
 ## Expiring record after certain period of time
 
@@ -164,7 +162,7 @@ To extract all or part of the associated records you could use 4 options:
 
 * :order
 
-  Either :desc or :asc (default), since records are stored with *Time.now.to_f* scores, by default they could be fetched only in that (or reversed) order. To order by different property you should:
+  Either :desc or :asc (default), since records are stored with *Time.now.to_f* scores, by default they could be fetched only in that (or reversed) order. To order a model's records by different property you should (records of a has_many are always ordered by the time they were added):
   
   1. specify *:sortable => true* as option in property declaration
   
@@ -212,23 +210,7 @@ class User < RedisOrm::Base
 end
 ```
 
-[UUID](https://rubygems.org/gems/uuid) gem is installed as a dependency. 
-
-An excerpt from https://github.com/assaf/uuid :
-
-UUID (universally unique identifier) are guaranteed to be unique across time and space. 
-
-A UUID is 128 bit long, and consists of a 60-bit time value, a 16-bit sequence number and a 48-bit node identifier. 
-
-Note: when using a forking server (Unicorn, Resque, Pipemaster, etc) you don’t want your forked processes using the same sequence number. Make sure to increment the sequence number each time a worker forks.
-
-For example, in config/unicorn.rb:
-
-```ruby
-after_fork do |server, worker|
-  UUID.generator.next_sequence
-end
-```
+Ids are random (version 4) UUIDs from Ruby's SecureRandom, without the dashes. Being random, they need no setup in forking servers (Unicorn, Puma workers, Resque, ...). Records are still listed in the order they were created, since that order comes from the time each id was added to "model_name:ids".
 
 ## Indices
 
@@ -456,6 +438,8 @@ ci2 = CatalogItem.create :title => book.title
 ci2.resource = book
 ```
 
+The other side keeps in step either way: `giftcard.catalog_item = ci1` sets *ci1.resource*, and `country.people << person` sets *person.location* for a `belongs_to :location, :polymorphic => true`.
+
 All associations supports following options:
 
 * *:as* 
@@ -561,6 +545,8 @@ When saving object standard ActiveModel's #valid? method is invoked at first. Th
 
 The object's id is stored in "model_name:ids" sorted set with Time.now.to_f as a score. So records are ordered by created_at time by default. Then record's indices are created/updated.
 
+The writes of one save (the hash, the id, indices, sorted sets) are sent together in one MULTI/EXEC, and so are the deletes of one destroy, so an error raised while they are being prepared (in a callback, say) leaves Redis as it was: nothing is sent. Redis doesn't roll back, though: if one command fails while the transaction runs (e.g. WRONGTYPE), the others still apply. Links changed through associations (`user.comments << comment`) are still written command by command.
+
 #save and .create return false / an unsaved record when validations fail or a before_* callback throws :abort. #save! and .create! raise RedisOrm::RecordInvalid (with #record) or RedisOrm::RecordNotSaved instead, and #destroy! raises RedisOrm::RecordNotDestroyed. All errors inherit from RedisOrm::Error.
 
 Values in Redis that can't be read as their property's type (e.g. a malformed date) are replaced by a default and reported through RedisOrm.logger, which logs warnings to $stderr unless you set it, e.g. `RedisOrm.logger = Rails.logger`.
@@ -575,33 +561,17 @@ Redis_orm also provides dirty methods to check whether the property has changed 
 
 ## Tests
 
-Though I'm a big fan of the Test::Unit all tests are based on RSpec. And the only reason I use RSpec is possibility to define *before(:all)* and *after(:all)* hooks. So I could spawn/kill redis-server's process (from test_helper.rb):
+The specs use the Redis server on localhost:6379 and **flush all its data before every example**, so don't point them at a server whose data you need.
 
-```ruby
-RSpec.configure do |config|
-  config.before(:all) do
-    path_to_conf = File.dirname(File.expand_path(__FILE__)) + "/redis.conf"
-    $redis_pid = spawn 'redis-server ' + path_to_conf, :out => "/dev/null"
-    sleep(0.3) # must be some delay otherwise "Connection refused - Unable to connect to Redis"
-    path_to_socket = File.dirname(File.expand_path(__FILE__)) + "/../redis.sock"
-    $redis = Redis.new(:host => 'localhost', :path => path_to_socket)
-  end
-  
-  config.before(:each) do
-    $redis.flushall if $redis
-  end
+```sh
+bundle exec rake           # RuboCop, then the specs
+bundle exec rake spec      # only the specs
+bundle exec rubocop        # only the lint checks
 
-  config.after(:each) do
-   $redis.flushall if $redis
-  end
-
-  config.after(:all) do
-    Process.kill 9, $redis_pid.to_i if $redis_pid
-  end
-end
+# against the oldest dependency versions the gemspec allows
+BUNDLE_GEMFILE=gemfiles/minimum.gemfile bundle install
+BUNDLE_GEMFILE=gemfiles/minimum.gemfile bundle exec rake spec
 ```
-
-To run all tests just invoke *rake test*
 
 ## Contributors
 

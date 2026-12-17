@@ -1,8 +1,6 @@
 module RedisOrm
   module Associations
     class HasManyProxy
-      include HasManyHelper
-      
       # +receiver+ is the record that has many +foreign_models+ (user for user.comments)
       def initialize(receiver, foreign_models, options)
         @records = []
@@ -49,9 +47,7 @@ module RedisOrm
           RedisOrm.redis.zadd(__key__, Time.now.to_f, record.id)
           receiver_instance.set_expire_on_reference_key(__key__)
 
-          record.get_indices.each do |index|
-            save_index_for_associated_record(index, record, index_scope)
-          end
+          record._add_index_entries(index_scope)
 
           receiver_instance._add_backlink(record, association_name)
         end
@@ -83,66 +79,23 @@ module RedisOrm
         self << records
       end
 
+      # with :limit, :offset, :order (:asc/:desc, by the time records were added) or :conditions;
+      # without them all records, newest first
       def all(options = {})
-        if options.is_a?(Hash) && (options[:limit] || options[:offset] || options[:order] || options[:conditions])
-          limit = if options[:limit] && options[:offset]
-            [options[:offset].to_i, options[:limit].to_i]            
-          elsif options[:limit]
-            [0, options[:limit].to_i]
-          end
+        return to_a unless options.is_a?(Hash) && (options.keys & %i[limit offset order conditions]).any?
 
-          prepared_index = if options[:conditions] && options[:conditions].is_a?(Hash)
-            properties = options[:conditions].collect{|key, value| key}
-
-            index = target_class.find_indices(properties, :first => true)
-
-            raise NotIndexFound if !index
-
-            construct_prepared_index(index, options[:conditions])
-          else
-            __key__
-          end
-
-          @records = []
-
-          # to DRY things up I use here check for index but *else* branch also imply that the index might have be used
-          # since *prepared_index* vary whether options[:conditions] are present or not
-          if index && index.options[:unique]
-            id = RedisOrm.redis.get prepared_index
-            @records << target_class.find(id)
-          else
-            ids = if options[:order].to_s == 'desc'
-              RedisOrm.redis.zrevrangebyscore(prepared_index, Time.now.to_f, 0, limit: limit)
-            else
-              RedisOrm.redis.zrangebyscore(prepared_index, 0, Time.now.to_f, limit: limit)
-            end
-            arr = target_class.find(ids)
-            @records += arr
-          end
-          @fetched = true
-          @records
-        else
-          fetch if !@fetched
-          @records
-        end
+        @records = query(options).to_a
+        @fetched = true
+        @records
       end
 
+      # find(id) (nil unless it's in this list), find(:all | :first | :last, options)
       def find(token = nil, options = {})
-        if token.is_a?(String) || token.is_a?(Integer)
-          record_id = RedisOrm.redis.zrank(__key__, token.to_i)
-          if record_id
-            @fetched = true
-            @records = target_class.find(token)
-          else
-            nil
-          end
-        elsif token == :all
-          all(options)
-        elsif token == :first
-          all(options.merge({:limit => 1}))[0]
-        elsif token == :last
-          reversed = options[:order] == 'desc' ? 'asc' : 'desc'
-          all(options.merge({limit: 1, order: reversed}))[0]
+        case token
+        when String, Integer then target_class.find(token) if RedisOrm.redis.zscore(__key__, token)
+        when :all then all(options)
+        when :first then query(options).first
+        when :last then query(options).last
         end
       end
 
@@ -185,12 +138,8 @@ module RedisOrm
           Keys.association(@receiver_key_prefix, @reciever_id, association_name)
         end
 
-        # "article:1:comments:moderated:true"
-        def construct_prepared_index(index, conditions_hash)
-          # in order not to depend on order of keys in *:conditions* hash we rather interate over the index itself
-          # and find corresponding values in *:conditions* hash
-          pairs = Array(index.name).map { |key| [key, conditions_hash[key]] }
-          Keys.index(index_scope, pairs, case_insensitive: index.options[:case_insensitive])
+        def query(options)
+          Query.new(target_class, ids_key: __key__, index_scope: index_scope, options: options, by_property: false)
         end
     end
   end

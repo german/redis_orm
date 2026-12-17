@@ -71,4 +71,13 @@ describe "configuration and per-model state" do
       expect(RedisOrm::Base.model_for(:no_such_model)).to be_nil
     end
   end
+
+  describe "uuid ids" do
+    it "are 32 lowercase hex characters, different for each record" do
+      ids = 3.times.map { UuidUser.create(name: "u").id }
+
+      expect(ids).to all(match(/\A\h{32}\z/))
+      expect(ids.uniq.size).to eq(3)
+    end
+  end
 end

@@ -56,10 +56,19 @@ module RedisOrm
       "#{scope}#{SEPARATOR}#{property}_ids"
     end
 
-    # "Abe:2": an entry of a sortable String list (the value first, so that the list sorts by it)
+    # "Abe\0002": a member of a sortable String property's sorted set. All members score 0, so redis
+    # orders them by their bytes: by the value first, then by id. The NUL byte sorts below any
+    # character, so "Abe" comes before "Abe Lincoln" and "Abe0" (":" would put it after "Abe0").
     def sortable_member(value, id)
-      join(value, id)
+      "#{value}#{SORTABLE_MEMBER_SEPARATOR}#{id}"
     end
+
+    # the record id in a sortable member (the value itself may contain anything)
+    def sortable_member_id(member)
+      member.rpartition(SORTABLE_MEMBER_SEPARATOR).last
+    end
+
+    SORTABLE_MEMBER_SEPARATOR = "\0"
 
     def join(*parts)
       parts.join(SEPARATOR)

@@ -19,21 +19,15 @@ class SortableUser < RedisOrm::Base
   index :age
 end
 
-path_to_conf = File.dirname(File.expand_path(__FILE__)) + "/../test/redis.conf"
-$redis_pid = spawn 'redis-server ' + path_to_conf, :out => "/dev/null"
-sleep(0.3) # must be some delay otherwise "Connection refused - Unable to connect to Redis"
-path_to_socket = File.dirname(File.expand_path(__FILE__)) + "/../redis.sock"
-begin
-  $redis = Redis.new(:host => 'localhost', :path => path_to_socket)
-rescue => e
-  puts 'Unable to create connection to the redis server: ' + e.message.inspect
-  Process.kill 9, $redis_pid.to_i if $redis_pid
-end
+# the local Redis, in a database of its own: the benchmark empties it before and after running
+# (set REDIS_URL to use another server or database)
+RedisOrm.redis = Redis.new(url: ENV.fetch("REDIS_URL", "redis://localhost:6379/15"))
+RedisOrm.redis.flushdb
 
 n = 100
 Benchmark.bmbm do |x|
-  x.report("creating regular user:") { for i in 1..n; u = User.create(:name => "user#{i}", :age => i, :wage => 100*i); end}
-  x.report("creating user w/ sortable attrs:") { for i in 1..n; u = SortableUser.create(:name => "user#{i}", :age => i, :wage => 100*i); end }
+  x.report("creating regular user:") { for i in 1..n; User.create(:name => "user#{i}", :age => i, :wage => 100*i); end}
+  x.report("creating user w/ sortable attrs:") { for i in 1..n; SortableUser.create(:name => "user#{i}", :age => i, :wage => 100*i); end }
 end
 
 Benchmark.bmbm do |x|
@@ -41,5 +35,4 @@ Benchmark.bmbm do |x|
   x.report("finding users w/ sortable attrs:") { SortableUser.find(:all, :limit => 5, :offset => 10, :order => [:name, :asc]) }
 end
 
-$redis.flushall if $redis
-Process.kill 9, $redis_pid.to_i if $redis_pid
+RedisOrm.redis.flushdb

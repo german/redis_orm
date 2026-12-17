@@ -24,7 +24,7 @@ module RedisOrm
         end
         
         define_method foreign_model_name do
-          __key__ = Keys.association(self.class.key_prefix, @id, foreign_model_name)
+          key = Keys.association(self.class.key_prefix, @id, foreign_model_name)
 
           if options[:polymorphic]
             model_type = RedisOrm.redis.get(Keys.polymorphic_type(self.class.key_prefix, @id, foreign_model_name))
@@ -34,7 +34,7 @@ module RedisOrm
           else
             # find model even if it's in some module
             model = RedisOrm::Base.model_for(foreign_model) || foreign_model.to_s.camelize.constantize
-            model.find(RedisOrm.redis.get(__key__))
+            model.find(RedisOrm.redis.get(key))
           end
         end
   
@@ -47,7 +47,7 @@ module RedisOrm
 
           # we need to store this to clear old association later
           old_assoc = self.send(foreign_model_name)
-          __key__ = Keys.association(self.class.key_prefix, id, foreign_model_name)
+          key = Keys.association(self.class.key_prefix, id, foreign_model_name)
 
           # find model even if it's in some module
           full_model_scope = RedisOrm::Base.model_for(foreign_model)
@@ -64,9 +64,9 @@ module RedisOrm
           else
             allowed_models = [foreign_model.to_s, full_model_scope&.model_name&.singular].compact
             if assoc_with_record.nil?
-              RedisOrm.redis.del(__key__)
+              RedisOrm.redis.del(key)
             elsif allowed_models.include?(assoc_with_record.model_name.singular)
-              RedisOrm.redis.set(__key__, assoc_with_record.id)
+              RedisOrm.redis.set(key, assoc_with_record.id)
             else
               raise TypeMismatchError
             end

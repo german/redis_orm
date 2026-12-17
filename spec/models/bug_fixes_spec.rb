@@ -115,15 +115,15 @@ describe "bug fixes" do
     it "does not duplicate entries when an unrelated property is updated" do
       @dan.update_attribute :address, "Seattle"
 
-      expect($redis.llen("sortable_user:name_ids")).to eq(SortableUser.count)
+      expect($redis.zcard("sortable_user:name_ids")).to eq(SortableUser.count)
       expect(SortableUser.find(:all, order: [:name, :asc])).to eq([@abe, @dan, @michael])
     end
 
-    it "removes the old value from index-scoped sortable lists" do
+    it "removes the old value from index-scoped sorted sets" do
       @abe.update_attribute :name, "Zed"
 
       expect(SortableUser.find(:all, conditions: {name: "Abe"}, order: [:name, :asc])).to eq([])
-      expect($redis.lrange("sortable_user:age:30:name_ids", 0, -1)).to eq(["Zed:#{@abe.id}"])
+      expect($redis.zrange("sortable_user:age:30:name_ids", 0, -1)).to eq(["Zed\0#{@abe.id}"])
     end
 
     it "removes the record from sortable sets scoped by the old index value" do
@@ -139,8 +139,8 @@ describe "bug fixes" do
       expect(SortableUser.find(:all, conditions: {age: 30}, order: [:name, :asc])).to eq([])
     end
 
-    it "inserts into index-scoped lists even when the neighbour is not in that list" do
-      zed = SortableUser.create name: "Zed", age: 99
+    it "sorts index-scoped sets even when the neighbour is not in that set" do
+      SortableUser.create name: "Zed", age: 99
       zoe = SortableUser.create name: "Zoe", age: 30
 
       expect(SortableUser.find(:all, conditions: {age: 30}, order: [:name, :asc])).to eq([@abe, zoe])
@@ -273,6 +273,132 @@ describe "bug fixes" do
 
       expect(push_category.articles.to_a).to eq([by_push])
       expect(assign_category.articles.to_a).to eq([by_assignment])
+    end
+  end
+
+  describe "destroy unlinks associated records under their :as names" do
+    # x <- g <- p <- r: each comment is a reply to the one before
+    def thread
+      x, g, p, r = %w[x g p r].map { |text| Comment.create(text: text) }
+      x.replies << g
+      g.replies << p
+      p.replies << r
+      [x, g, p, r]
+    end
+
+    it "removes a destroyed reply from its parent's :as list" do
+      _x, g, p, r = thread
+
+      r.destroy
+
+      expect(p.replies.count).to eq(0)
+      expect(Comment.find(p.id).reply_to.id).to eq(g.id)
+    end
+
+    it "clears the :as link of records that pointed to the destroyed one" do
+      _x, _g, p, r = thread
+
+      p.destroy
+
+      expect(RedisOrm.redis.exists?("comment:#{r.id}:reply_to")).to be(false)
+      expect(Comment.find(r.id).reply_to).to be_nil
+    end
+
+    it "leaves links that point to other records alone" do
+      x, g, p, _r = thread
+
+      p.destroy
+
+      # g is p's parent: g loses p as a reply but keeps its own parent
+      expect(g.replies.count).to eq(0)
+      expect(Comment.find(g.id).reply_to.id).to eq(x.id)
+    end
+  end
+
+  describe "destroy unlinks polymorphic belongs_to" do
+    it "clears the link of a has_one's record" do
+      giftcard = Giftcard.create(title: "gift")
+      item = CatalogItem.create(title: "item")
+      item.resource = giftcard
+
+      giftcard.destroy
+
+      expect(CatalogItem.find(item.id).resource).to be_nil
+      expect($redis.exists?("catalog_item:#{item.id}:resource_type")).to be(false)
+      expect($redis.exists?("catalog_item:#{item.id}:resource_id")).to be(false)
+    end
+
+    it "clears the links of a has_many's records" do
+      country = Country.create(name: "Ukraine")
+      person = Person.create(name: "Dmytro")
+      person.location = country
+
+      country.destroy
+
+      # (a stale link would read as nil too, since its record is gone: check the keys)
+      expect(Person.find(person.id).location).to be_nil
+      expect($redis.exists?("person:#{person.id}:location_type")).to be(false)
+      expect($redis.exists?("person:#{person.id}:location_id")).to be(false)
+    end
+
+    it "leaves a link to another model with the same id alone" do
+      giftcard = Giftcard.create(title: "gift")
+      book = Book.create(title: "book")
+      expect(book.id).to eq(giftcard.id) # each model counts its own ids
+
+      item = CatalogItem.create(title: "item")
+      item.resource = book
+      # a stale link from the giftcard (the setters keep both sides in step, so it's written by hand)
+      $redis.set("giftcard:#{giftcard.id}:catalog_item", item.id)
+
+      giftcard.destroy
+
+      expect(CatalogItem.find(item.id).resource).to eq(book)
+    end
+  end
+
+  describe "polymorphic belongs_to as the other side of has_many/has_one" do
+    it "<< sets the polymorphic link" do
+      country = Country.create(name: "Ukraine")
+      person = Person.create(name: "Dmytro")
+
+      country.people << person
+
+      expect(Person.find(person.id).location).to eq(country)
+    end
+
+    it "remove clears the polymorphic link" do
+      country = Country.create(name: "Ukraine")
+      person = Person.create(name: "Dmytro")
+      person.location = country
+
+      country.people.remove(person)
+
+      expect($redis.exists?("person:#{person.id}:location_id")).to be(false)
+      expect(Person.find(person.id).location).to be_nil
+    end
+
+    it "has_one= sets and clears the polymorphic link" do
+      giftcard = Giftcard.create(title: "gift")
+      item = CatalogItem.create(title: "item")
+
+      giftcard.catalog_item = item
+      expect(CatalogItem.find(item.id).resource).to eq(giftcard)
+
+      giftcard.catalog_item = nil
+      expect($redis.exists?("catalog_item:#{item.id}:resource_id")).to be(false)
+    end
+
+    it "moving the record to another owner leaves the old owner's list" do
+      city = City.create(name: "Kyiv")
+      country = Country.create(name: "Ukraine")
+      person = Person.create(name: "Dmytro")
+      city.people << person
+
+      country.people << person
+
+      expect(city.people.count).to eq(0)
+      expect(Person.find(person.id).location).to eq(country)
     end
   end
 
