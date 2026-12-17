@@ -11,7 +11,7 @@ FEATURES
 * RedisOrm.configure { |config| config.redis = ...; config.logger = ... } instead of the $redis global (still used if set)
 * callbacks are ActiveModel::Callbacks (before/after/around save, create, update, destroy; halt with throw :abort)
 * save!, create!, destroy! with RecordInvalid, RecordNotSaved, RecordNotDestroyed
-* a save or destroy is sent in one MULTI/EXEC, and all properties in one HSET
+* a save or destroy is sent in one MULTI/EXEC, and all properties in one HSET; so is a change made through an association (<<, =, remove, belongs_to/has_one setters), with both sides of the link
 * increment!/decrement! add to Integer and Float properties atomically in Redis (HINCRBY)
 * has_many#remove; << and = keep both sides of an association in step, polymorphic belongs_to included
 * uuid ids come from SecureRandom (random, so nothing to do after forking)
@@ -22,6 +22,8 @@ BUGS
 * indices and links left behind by updates and destroy, including :as and polymorphic links
 * has_many for models inside a module; links back between models inside a module, and polymorphic links to them
 * has_one with :as links back too (unless its model has another association to the same model)
+* two models with dependent: :destroy on each other no longer destroy each other until the stack overflows
+* create(expire_in: ...) sets the TTL in the same MULTI/EXEC as the record, so it can't be left without one
 
 v0.7 [03-05-2013]
 FEATURES

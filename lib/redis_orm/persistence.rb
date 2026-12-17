@@ -1,6 +1,6 @@
 module RedisOrm
-  # Writing records: create, save, update and destroy. The writes of one save or destroy are sent
-  # together in one MULTI/EXEC (see WriteBatch).
+  # Writing records: create, save, update and destroy. The writes of one save or destroy, including
+  # the ones it makes to other records, are sent together in one MULTI/EXEC (see WriteBatch).
   module Persistence
     extend ActiveSupport::Concern
 
@@ -19,7 +19,14 @@ module RedisOrm
       private def _create(options)
         expire_in = options[:expire_in] || options["expire_in"]
         obj = new(options.except(:expire_in, "expire_in"), nil, false)
-        return obj unless yield(obj)
+        # set in the save's own MULTI, so the record never exists without it
+        obj.instance_variable_set(:@_expire_in, expire_in.to_i) if !expire_in.blank?
+        saved = begin
+          yield(obj)
+        ensure
+          obj.remove_instance_variable(:@_expire_in) if obj.instance_variable_defined?(:@_expire_in)
+        end
+        return obj unless saved
 
         # make possible binding related models while creating class instance
         options.each do |k, v|
@@ -27,8 +34,6 @@ module RedisOrm
             obj.send("#{k}=", v)
           end
         end
-
-        RedisOrm.redis.expire(obj.__redis_record_key, expire_in.to_i) if !expire_in.blank?
 
         obj
       end
@@ -122,7 +127,8 @@ module RedisOrm
     # returns true, or false if a before_destroy callback threw :abort
     def destroy
       run_callbacks :destroy do
-        # deletes are collected and sent in one MULTI/EXEC at the end (reads still see the record)
+        # deletes are collected and sent in one MULTI/EXEC at the end, with the unlinking of other
+        # records and dependent destroys (reads still see the record)
         _batch_writes { _destroy_record }
       end
     end
@@ -204,28 +210,14 @@ module RedisOrm
       records.each(&:destroy) if assoc[:options][:dependent] == :destroy
     end
 
-    # writes made inside the block are sent together in one MULTI/EXEC when it ends, or not at all
-    # if it raises (then +on_abort+ is called); a nested call joins the outer batch.
-    # Redis doesn't roll back: if a command fails while EXEC runs (e.g. WRONGTYPE), the others still apply.
-    def _batch_writes(on_abort: nil)
-      return yield if @_write_batch
-
-      batch = @_write_batch = WriteBatch.new
-      begin
-        result = yield
-      rescue StandardError
-        on_abort&.call
-        raise
-      ensure
-        remove_instance_variable(:@_write_batch)
-      end
-      batch.commit
-      result
+    # writes made inside the block are sent together in one MULTI/EXEC, see WriteBatch.run
+    def _batch_writes(on_abort: nil, &block)
+      WriteBatch.run(on_abort: on_abort, &block)
     end
 
-    # where writes go: the batch of the save/destroy in progress, or straight to redis
+    # where writes go: the batch of the operation in progress, or straight to redis
     def _redis_writes
-      @_write_batch || RedisOrm.redis
+      WriteBatch.writer
     end
 
     def _save_to_redis
@@ -238,6 +230,7 @@ module RedisOrm
       # all properties in one HSET (it used to be one HSET, and one EXPIRE, per property)
       _redis_writes.hset(__redis_record_key, fields) unless fields.empty?
       set_expire_on_reference_key(__redis_record_key)
+      _redis_writes.expire(__redis_record_key, @_expire_in) if @_expire_in # create(..., expire_in:)
 
       _add_sortable_entries
     end

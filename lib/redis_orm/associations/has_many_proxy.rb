@@ -22,7 +22,7 @@ module RedisOrm
       end
       
       def fetch
-        ids = RedisOrm.redis.zrevrangebyscore __key__, Time.now.to_f, 0
+        ids = WriteBatch.members_newest_first(__key__)
         @records = target_class.find(ids)
         @fetched = true
       end
@@ -41,42 +41,50 @@ module RedisOrm
       # user.avatars << Avatar.find(23) => user:1:avatars => [23]
       #
       # also links each record back to the receiver (avatar.user, or category.articles for
-      # article.categories), with or without :as
+      # article.categories), with or without :as. All of it is written in one MULTI/EXEC.
       def <<(new_records)
-        new_records.to_a.each do |record|
-          RedisOrm.redis.zadd(__key__, Time.now.to_f, record.id)
-          receiver_instance.set_expire_on_reference_key(__key__)
+        WriteBatch.run do
+          new_records.to_a.each do |record|
+            WriteBatch.writer.zadd(__key__, Time.now.to_f, record.id)
+            receiver_instance.set_expire_on_reference_key(__key__)
 
-          record._add_index_entries(index_scope)
+            record._add_index_entries(index_scope)
 
-          receiver_instance._add_backlink(record, association_name)
+            receiver_instance._add_backlink(record, association_name)
+          end
         end
-        @fetched = false
 
         # return *self* here so calls could be chained
         self
+      ensure
+        @fetched = false # fetched again next time, also if it failed
       end
 
       # takes +record+ out of the list and drops its link back to the receiver;
       # the record itself stays
       def remove(record)
-        return self unless RedisOrm.redis.zrank(__key__, record.id)
-
-        RedisOrm.redis.zrem(__key__, record.id)
-        record._remove_index_entries(index_scope)
-        # the membership check above ends the recursion for many-to-many links
-        receiver_instance._remove_backlink(record, association_name)
-        @fetched = false
+        WriteBatch.run do
+          # (seeing the writes of the batch, this check ends the recursion for many-to-many links)
+          if WriteBatch.member?(__key__, record.id)
+            WriteBatch.writer.zrem(__key__, record.id)
+            record._remove_index_entries(index_scope)
+            receiver_instance._remove_backlink(record, association_name)
+          end
+        end
         self
+      ensure
+        @fetched = false
       end
 
       # what *user.comments = [...]* does: records no longer in the list are removed (and unlinked),
-      # then all of +records+ are added, like with <<
+      # then all of +records+ are added, like with <<; in one MULTI/EXEC
       def replace(records)
         records = records.to_a
         kept_ids = records.map { |record| record.id.to_s }
-        to_a.reject { |record| kept_ids.include?(record.id.to_s) }.each { |record| remove(record) }
-        self << records
+        WriteBatch.run do
+          to_a.reject { |record| kept_ids.include?(record.id.to_s) }.each { |record| remove(record) }
+          self << records
+        end
       end
 
       # with :limit, :offset, :order (:asc/:desc, by the time records were added) or :conditions;
@@ -92,7 +100,7 @@ module RedisOrm
       # find(id) (nil unless it's in this list), find(:all | :first | :last, options)
       def find(token = nil, options = {})
         case token
-        when String, Integer then target_class.find(token) if RedisOrm.redis.zscore(__key__, token)
+        when String, Integer then target_class.find(token) if WriteBatch.member?(__key__, token)
         when :all then all(options)
         when :first then query(options).first
         when :last then query(options).last
@@ -102,7 +110,7 @@ module RedisOrm
       # removes the record with +id+, see #remove
       def delete(id)
         record = target_class.find(id)
-        record ? remove(record) : RedisOrm.redis.zrem(__key__, id.to_i)
+        record ? remove(record) : WriteBatch.writer.zrem(__key__, id.to_i)
       end
 
       def count

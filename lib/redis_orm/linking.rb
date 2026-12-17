@@ -17,7 +17,7 @@ module RedisOrm
     def _add_backlink(record, via)
       if (name = _inverse_has_many_name(record, except: via))
         key = Keys.association(record.class.key_prefix, record.id, name)
-        record.public_send(name) << self unless RedisOrm.redis.zrank(key, @id)
+        record.public_send(name) << self unless WriteBatch.member?(key, @id)
       elsif (inverse = _inverse_singular(record, [:belongs_to, :has_one]))
         record.public_send("#{inverse.name}=", self) unless _linked_from?(record, inverse)
       end
@@ -85,11 +85,11 @@ module RedisOrm
     def _linked_from?(record, inverse)
       prefix = record.class.key_prefix
       if inverse.polymorphic
-        type, id = RedisOrm.redis.mget(Keys.polymorphic_type(prefix, record.id, inverse.name),
-                                       Keys.polymorphic_id(prefix, record.id, inverse.name))
+        type, id = WriteBatch.mget(Keys.polymorphic_type(prefix, record.id, inverse.name),
+                                   Keys.polymorphic_id(prefix, record.id, inverse.name))
         type == model_name.singular && id == @id.to_s
       else
-        RedisOrm.redis.get(Keys.association(prefix, record.id, inverse.name)) == @id.to_s
+        WriteBatch.get(Keys.association(prefix, record.id, inverse.name)) == @id.to_s
       end
     end
 
