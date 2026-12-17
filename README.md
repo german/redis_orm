@@ -547,7 +547,7 @@ When saving object standard ActiveModel's #valid? method is invoked at first. Th
 
 The object's id is stored in "model_name:ids" sorted set with Time.now.to_f as a score. So records are ordered by created_at time by default. Then record's indices are created/updated.
 
-The writes of one save (the hash, the id, indices, sorted sets) are sent together in one MULTI/EXEC, and so are the deletes of one destroy, so an error raised while they are being prepared (in a callback, say) leaves Redis as it was: nothing is sent. Redis doesn't roll back, though: if one command fails while the transaction runs (e.g. WRONGTYPE), the others still apply. Links changed through associations (`user.comments << comment`) are still written command by command.
+The writes of one save (the hash, the id, indices, sorted sets, the *expire_in* TTL) are sent together in one MULTI/EXEC, and so are the deletes of one destroy, together with the links it drops on other records and the records it destroys through *dependent: :destroy*. Changing a link (`user.comments << comment`, `comment.user = user`, `user.comments = [...]`, `user.comments.remove(comment)`) is one MULTI/EXEC too, with both sides of the link and the old record's link back. So an error raised while the writes are being prepared (in a callback, say) leaves Redis as it was: nothing is sent. Redis doesn't roll back, though: if one command fails while the transaction runs (e.g. WRONGTYPE), the others still apply.
 
 #save and .create return false / an unsaved record when validations fail or a before_* callback throws :abort. #save! and .create! raise RedisOrm::RecordInvalid (with #record) or RedisOrm::RecordNotSaved instead, and #destroy! raises RedisOrm::RecordNotDestroyed. All errors inherit from RedisOrm::Error.
 

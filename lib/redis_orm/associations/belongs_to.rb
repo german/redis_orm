@@ -26,15 +26,16 @@ module RedisOrm
         define_method foreign_model_name do
           key = Keys.association(self.class.key_prefix, @id, foreign_model_name)
 
+          # read through the batch, so a link changed earlier in the same operation reads as changed
           if options[:polymorphic]
-            model_type = RedisOrm.redis.get(Keys.polymorphic_type(self.class.key_prefix, @id, foreign_model_name))
+            model_type = WriteBatch.get(Keys.polymorphic_type(self.class.key_prefix, @id, foreign_model_name))
             if model_type
-              (RedisOrm::Base.model_for(model_type) || model_type.to_s.camelize.constantize).find(RedisOrm.redis.get(Keys.polymorphic_id(self.class.key_prefix, @id, foreign_model_name)))
+              (RedisOrm::Base.model_for(model_type) || model_type.to_s.camelize.constantize).find(WriteBatch.get(Keys.polymorphic_id(self.class.key_prefix, @id, foreign_model_name)))
             end
           else
             # find model even if it's in some module
             model = RedisOrm::Base.model_for(foreign_model, self.class) || foreign_model.to_s.camelize.constantize
-            model.find(RedisOrm.redis.get(key))
+            model.find(WriteBatch.get(key))
           end
         end
   
@@ -45,47 +46,50 @@ module RedisOrm
           # (*create* assigns associations again right after saving)
           return if id.nil?
 
-          # we need to store this to clear old association later
-          old_assoc = self.send(foreign_model_name)
-          key = Keys.association(self.class.key_prefix, id, foreign_model_name)
+          # this link, the new record's link back and the old record's unlinking, in one MULTI/EXEC
+          WriteBatch.run do
+            # we need to store this to clear old association later
+            old_assoc = self.send(foreign_model_name)
+            key = Keys.association(self.class.key_prefix, id, foreign_model_name)
 
-          # find model even if it's in some module
-          full_model_scope = RedisOrm::Base.model_for(foreign_model, self.class)
+            # find model even if it's in some module
+            full_model_scope = RedisOrm::Base.model_for(foreign_model, self.class)
 
-          if options[:polymorphic]
-            if assoc_with_record.nil?
-              RedisOrm.redis.del(Keys.polymorphic_type(self.class.key_prefix, id, foreign_model_name),
-                                 Keys.polymorphic_id(self.class.key_prefix, id, foreign_model_name))
+            if options[:polymorphic]
+              if assoc_with_record.nil?
+                WriteBatch.writer.del(Keys.polymorphic_type(self.class.key_prefix, id, foreign_model_name),
+                                      Keys.polymorphic_id(self.class.key_prefix, id, foreign_model_name))
+              else
+                # the type names the model (not its key prefix), so it can be found again
+                WriteBatch.writer.set(Keys.polymorphic_type(self.class.key_prefix, id, foreign_model_name), assoc_with_record.model_name.singular)
+                WriteBatch.writer.set(Keys.polymorphic_id(self.class.key_prefix, id, foreign_model_name), assoc_with_record.id)
+              end
             else
-              # the type names the model (not its key prefix), so it can be found again
-              RedisOrm.redis.set(Keys.polymorphic_type(self.class.key_prefix, id, foreign_model_name), assoc_with_record.model_name.singular)
-              RedisOrm.redis.set(Keys.polymorphic_id(self.class.key_prefix, id, foreign_model_name), assoc_with_record.id)
+              allowed_models = [foreign_model.to_s, full_model_scope&.model_name&.singular].compact
+              if assoc_with_record.nil?
+                WriteBatch.writer.del(key)
+              elsif allowed_models.include?(assoc_with_record.model_name.singular)
+                WriteBatch.writer.set(key, assoc_with_record.id)
+              else
+                raise TypeMismatchError
+              end
             end
-          else
-            allowed_models = [foreign_model.to_s, full_model_scope&.model_name&.singular].compact
-            if assoc_with_record.nil?
-              RedisOrm.redis.del(key)
-            elsif allowed_models.include?(assoc_with_record.model_name.singular)
-              RedisOrm.redis.set(key, assoc_with_record.id)
-            else
-              raise TypeMismatchError
-            end
-          end
 
-          # the reference index of this association ("note:owner:<user id>") holds ids of *this* model
-          _update_reference_index(foreign_model_name, old_assoc, assoc_with_record)
+            # the reference index of this association ("note:owner:<user id>") holds ids of *this* model
+            _update_reference_index(foreign_model_name, old_assoc, assoc_with_record)
 
-          # the old associated record should stop pointing back to this one (e.g. 'node.owner = nil')
-          _unlink_from(old_assoc) if old_assoc && !_same_record?(old_assoc, assoc_with_record)
+            # the old associated record should stop pointing back to this one (e.g. 'node.owner = nil')
+            _unlink_from(old_assoc) if old_assoc && !_same_record?(old_assoc, assoc_with_record)
 
-          if assoc_with_record
-            # create the backlink if *assoc_with_record* declares has_many/has_one to this model
-            # and doesn't hold this record yet (in order not to provoke recursion)
-            if (name = _inverse_has_many_name(assoc_with_record))
-              key = Keys.association(assoc_with_record.class.key_prefix, assoc_with_record.id, name)
-              assoc_with_record.public_send(name) << self unless RedisOrm.redis.zrank(key, id)
-            elsif (name = _inverse_singular_name(assoc_with_record, [:has_one])) && assoc_with_record.public_send(name).nil?
-              assoc_with_record.public_send("#{name}=", self)
+            if assoc_with_record
+              # create the backlink if *assoc_with_record* declares has_many/has_one to this model
+              # and doesn't hold this record yet (in order not to provoke recursion)
+              if (name = _inverse_has_many_name(assoc_with_record))
+                key = Keys.association(assoc_with_record.class.key_prefix, assoc_with_record.id, name)
+                assoc_with_record.public_send(name) << self unless WriteBatch.member?(key, id)
+              elsif (name = _inverse_singular_name(assoc_with_record, [:has_one])) && assoc_with_record.public_send(name).nil?
+                assoc_with_record.public_send("#{name}=", self)
+              end
             end
           end
         end

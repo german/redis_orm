@@ -87,7 +87,7 @@ module RedisOrm
     # removes this record's id from an index key without touching other records stored there
     def _remove_from_index(key, index)
       if index.options[:unique]
-        _redis_writes.del(key) if RedisOrm.redis.get(key) == @id.to_s
+        _redis_writes.del(key) if WriteBatch.get(key) == @id.to_s
       else
         _redis_writes.zrem(key, @id)
       end
