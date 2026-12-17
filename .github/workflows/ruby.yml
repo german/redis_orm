@@ -11,6 +11,7 @@ on:
 
 jobs:
   test:
+    name: test (Ruby ${{ matrix.ruby-version }}, ${{ matrix.gemfile }})
     runs-on: ubuntu-latest
 
     strategy:
@@ -18,6 +19,15 @@ jobs:
       matrix:
         # activesupport/activemodel 8 and redis 6 need Ruby >= 3.2
         ruby-version: ['3.2', '3.3', '3.4', '4.0']
+        gemfile: [Gemfile]
+        # an include that changes a value is a job of its own (one that only adds a key would be merged)
+        include:
+          # the oldest dependency versions the gemspec allows, on the oldest Ruby
+          - ruby-version: '3.2'
+            gemfile: gemfiles/minimum.gemfile
+
+    env:
+      BUNDLE_GEMFILE: ${{ matrix.gemfile }}
 
     services:
       redis:
@@ -38,4 +48,16 @@ jobs:
         ruby-version: ${{ matrix.ruby-version }}
         bundler-cache: true # runs 'bundle install' and caches installed gems automatically
     - name: Run tests
-      run: bundle exec rspec
+      run: bundle exec rake spec
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: Set up Ruby
+      uses: ruby/setup-ruby@v1
+      with:
+        ruby-version: '4.0'
+        bundler-cache: true
+    - name: RuboCop
+      run: bundle exec rubocop

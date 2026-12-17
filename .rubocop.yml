@@ -1,0 +1,37 @@
+# Only the cops that catch bugs (Lint, Security) and packaging mistakes (Gemspec, Bundler) for now:
+# the code predates any style guide, so style cops can be turned on one at a time later.
+AllCops:
+  TargetRubyVersion: 3.2
+  NewCops: enable
+  DisabledByDefault: true
+  SuggestExtensions: false
+  Exclude:
+    - "tmp/**/*"
+    - "vendor/**/*"
+
+Lint:
+  Enabled: true
+
+Security:
+  Enabled: true
+
+Gemspec:
+  Enabled: true
+
+Bundler:
+  Enabled: true
+
+# `x.should == 1` reads as a comparison whose result is thrown away
+Lint/Void:
+  Exclude:
+    - "spec/**/*"
+
+# specs compare a stored float with the exact value they stored
+Lint/FloatComparison:
+  Exclude:
+    - "spec/**/*"
+
+# spec/classes/empty_person.rb is a model without properties on purpose
+Lint/EmptyClass:
+  Exclude:
+    - "spec/**/*"

@@ -18,7 +18,7 @@ describe "redis keys" do
       "sortable_user:name_ids", "sortable_user:age_ids", "sortable_user:age:30:name_ids",
       "sortable_user:name:Abe:age_ids"
     )
-    expect($redis.lrange("sortable_user:name_ids", 0, -1)).to eq(["Abe:#{sortable.id}"])
+    expect($redis.zrange("sortable_user:name_ids", 0, -1)).to eq(["Abe\0#{sortable.id}"])
   end
 
   describe "key_prefix" do

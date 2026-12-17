@@ -121,7 +121,7 @@ describe "check indices for associations" do
   it "should return first model if it exists, when conditions contain associated object" do
     user = User.create :name => "Dmitrii Samoilov", :age => 99, :wage => 35_000, :first_name => "Dmitrii", :last_name => "Samoilov"
     note = Note.create :body => "a test to test"
-    note2 = Note.create :body => "aero"
+    Note.create :body => "aero"
     
     note.owner = user
     

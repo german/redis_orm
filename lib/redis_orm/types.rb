@@ -1,4 +1,7 @@
 module RedisOrm
+  # there is no Boolean class in Ruby, so properties declared as RedisOrm::Boolean hold true or false
+  class Boolean; end # rubocop:disable Lint/EmptyClass -- only a name to declare properties with
+
   # How a property's value is written to Redis, read back, and scored in a sortable set, in one place,
   # so that writing and reading stay in step. +type+ is the property's class name as declared
   # ("Integer", "RedisOrm::Boolean", ...).
@@ -8,8 +11,6 @@ module RedisOrm
     # the value stored in the record's hash
     def serialize(type, value)
       case type
-      when /Time|DateTime/
-        value.to_s
       when 'Integer'
         value.to_i
       when 'Float'
@@ -17,8 +18,9 @@ module RedisOrm
       when 'RedisOrm::Boolean'
         (value == "false" || value == false) ? 'false' : 'true'
       when /Array|Hash/
-        value.to_json
-      else
+        # the json library itself, not ActiveSupport's to_json (ActiveSupport 7.2's fails with json 3)
+        JSON.generate(value)
+      else # String, Time, DateTime, Date
         value.to_s
       end
     end
@@ -46,7 +48,7 @@ module RedisOrm
       end
     end
 
-    # the score of a record in a sortable property's sorted set (String properties use lists instead)
+    # the score of a record in a sortable property's sorted set (String properties score 0 and sort by value instead)
     def score(type, value)
       case type
       when 'RedisOrm::Boolean'

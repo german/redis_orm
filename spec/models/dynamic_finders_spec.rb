@@ -1,14 +1,6 @@
 require 'spec_helper.rb'
 
 describe "check associations" do
-  class DynamicFinderUser < RedisOrm::Base
-    property :first_name, String
-    property :last_name, String
-
-    index :first_name, :unique => true
-    index :last_name,  :unique => true
-    index [:first_name, :last_name], :unique => false
-  end
 
   it "should create and use indexes to implement dynamic finders" do
     user1 = DynamicFinderUser.new
@@ -53,8 +45,6 @@ describe "check associations" do
     expect(CustomUser.find_all_by_first_name("Dmitrii").size).to eq(2)
   end
 
-  # TODO
-  it "should properly delete indices when record was deleted" do
-    
-  end
+  # TODO: an example without a block is reported as pending
+  it "should properly delete indices when record was deleted"
 end

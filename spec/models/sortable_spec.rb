@@ -9,7 +9,7 @@ describe "test options" do
   end
 
   it "should return records in specified order" do
-    expect($redis.llen("sortable_user:name_ids").to_i).to eq(SortableUser.count)
+    expect($redis.zcard("sortable_user:name_ids").to_i).to eq(SortableUser.count)
     expect($redis.zcard("sortable_user:age_ids").to_i).to eq(SortableUser.count)
     expect($redis.zcard("sortable_user:wage_ids").to_i).to eq(SortableUser.count)
     
@@ -42,7 +42,7 @@ describe "test options" do
   it "should update keys after the persisted object was edited and sort properly" do
     @abe.update_attributes :name => "Zed", :age => 12, :wage => 10.0, :address => "Santa Fe"
 
-    expect($redis.llen("sortable_user:name_ids").to_i).to eq(SortableUser.count)
+    expect($redis.zcard("sortable_user:name_ids").to_i).to eq(SortableUser.count)
     expect($redis.zcard("sortable_user:age_ids").to_i).to eq(SortableUser.count)
     expect($redis.zcard("sortable_user:wage_ids").to_i).to eq(SortableUser.count)
 
@@ -60,7 +60,7 @@ describe "test options" do
     user_count = SortableUser.count
     @abe.destroy
 
-    expect($redis.llen("sortable_user:name_ids").to_i).to eq(user_count - 1)
+    expect($redis.zcard("sortable_user:name_ids").to_i).to eq(user_count - 1)
     expect($redis.zcard("sortable_user:age_ids").to_i).to eq(user_count - 1)
     expect($redis.zcard("sortable_user:wage_ids").to_i).to eq(user_count - 1)
 

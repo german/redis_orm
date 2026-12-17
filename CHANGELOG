@@ -1,3 +1,26 @@
+v1.0.0 [unreleased]
+UPGRADING
+* needs Ruby >= 3.2, activesupport/activemodel >= 7.2, redis-rb >= 5.0; the uuid gem is no longer used
+* sortable String properties are kept in sorted sets instead of lists: run `Model.rebuild_sortable_indices!` once for each model that has one (until then saving it raises WRONGTYPE)
+* Hash properties come back with string keys, also before reloading
+* a new record's id is nil (it used to be 0); to_key returns [id]
+* errors are no longer swallowed: every error inherits RedisOrm::Error
+* two models whose key prefixes clash (Admin::User and AdminUser) raise when loaded; set `self.key_prefix = "..."` on one of them
+* `has_many=` replaces the list and unlinks the records it drops, with or without :as
+FEATURES
+* RedisOrm.configure { |config| config.redis = ...; config.logger = ... } instead of the $redis global (still used if set)
+* callbacks are ActiveModel::Callbacks (before/after/around save, create, update, destroy; halt with throw :abort)
+* save!, create!, destroy! with RecordInvalid, RecordNotSaved, RecordNotDestroyed
+* a save or destroy is sent in one MULTI/EXEC, and all properties in one HSET
+* has_many#remove; << and = keep both sides of an association in step, polymorphic belongs_to included
+* uuid ids come from SecureRandom (random, so nothing to do after forking)
+BUGS
+* validations declared on one model no longer apply to every model
+* sorting by Time, DateTime, Boolean and negative numbers; String values containing ":"
+* :offset without :limit was ignored; limit: 0 returned everything for String sorts; find(:last) ignored a property order
+* indices and links left behind by updates and destroy, including :as and polymorphic links
+* has_many for models inside a module
+
 v0.7 [03-05-2013]
 FEATURES
 * implemented Array and Hash properties types
