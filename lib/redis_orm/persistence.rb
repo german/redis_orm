@@ -85,6 +85,40 @@ module RedisOrm
       save
     end
 
+    # Adds +by+ to an Integer or Float property in redis (HINCRBY / HINCRBYFLOAT), so increments made at
+    # the same time by other threads or processes all count; the property then holds the sum redis returned.
+    # Like ActiveRecord's increment!, it skips validations and callbacks.
+    #
+    # Not for indexed or sortable properties: moving the record between their keys needs the old value,
+    # which another increment could change meanwhile.
+    def increment!(attribute, by = 1)
+      raise RecordNotSaved.new("Failed to increment #{attribute}: the record isn't saved yet", self) unless persisted?
+
+      name = attribute.to_s
+      prop = self.class.properties.detect { |property| property[:name].to_s == name }
+      raise Error, "#{model_name.name} has no property #{name}" unless prop
+      raise Error, "#{model_name.name}##{name} isn't an Integer or Float" unless %w[Integer Float].include?(prop[:class])
+      raise Error, "#{model_name.name}##{name} is sortable, so it can't be incremented atomically" if prop[:options][:sortable]
+      if self.class.indices.any? { |index| Array(index.name).map(&:to_s).include?(name) }
+        raise Error, "#{model_name.name}##{name} has an index, so it can't be incremented atomically"
+      end
+
+      value = if prop[:class] == "Float"
+        RedisOrm.redis.hincrbyfloat(__redis_record_key, name, by.to_f)
+      else
+        RedisOrm.redis.hincrby(__redis_record_key, name, by.to_i)
+      end
+
+      instance_variable_set(:"@#{name}", value)
+      clear_attribute_changes([name]) # it's what redis holds, not an unsaved change
+      self
+    end
+
+    # increment!(attribute, -by)
+    def decrement!(attribute, by = 1)
+      increment!(attribute, -by)
+    end
+
     # returns true, or false if a before_destroy callback threw :abort
     def destroy
       run_callbacks :destroy do

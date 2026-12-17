@@ -343,7 +343,9 @@ user.profile # => profile
 profile.user # => user
 ```
 
-Backlink is automatically created.
+Backlink is automatically created, with or without *:as*, and assigning another record (or nil) unlinks the old one. The exception is a model with two associations to the same model: given *has_one :photo, :as => :front_photo* and *has_many :photos* in Album, *photo.album* belongs to the has_many, so *album.front_photo = photo* leaves it alone.
+
+Associations between models inside a module work the same way: in *Shop::Order*, *belongs_to :customer* means *Shop::Customer* if there is one.
 
 ### has_many/has_many associations (HABTM)
 
@@ -550,6 +552,19 @@ The writes of one save (the hash, the id, indices, sorted sets) are sent togethe
 #save and .create return false / an unsaved record when validations fail or a before_* callback throws :abort. #save! and .create! raise RedisOrm::RecordInvalid (with #record) or RedisOrm::RecordNotSaved instead, and #destroy! raises RedisOrm::RecordNotDestroyed. All errors inherit from RedisOrm::Error.
 
 Values in Redis that can't be read as their property's type (e.g. a malformed date) are replaced by a default and reported through RedisOrm.logger, which logs warnings to $stderr unless you set it, e.g. `RedisOrm.logger = Rails.logger`.
+
+## Atomic increments
+
+Two processes that both read a counter, add to it and save it lose one of the updates. *increment!* and *decrement!* do the addition in Redis instead (HINCRBY, or HINCRBYFLOAT for Floats), so updates made at the same time all count:
+
+```ruby
+article.increment!(:karma)     # +1
+article.increment!(:karma, 5)
+article.decrement!(:karma, 2)
+article.karma                  # the value Redis returned after this record's last increment
+```
+
+Like ActiveRecord's, they skip validations and callbacks. They work on Integer and Float properties that have no index and aren't sortable: updating those keys needs the old value, which another increment could change in the meantime.
 
 ## Dirty
 

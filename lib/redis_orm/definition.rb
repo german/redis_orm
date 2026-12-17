@@ -41,12 +41,31 @@ module RedisOrm
         @key_prefix = Keys.claim(prefix.to_s, self)
       end
 
-      # the model class for an association name like :article or :brochure, even inside a module
-      def model_for(name)
+      # The model class for an association name like :article or :brochure, even inside a module, or
+      # for a stored singular name like "epsilon_board" (Epsilon::Board). +context+ is the model that
+      # declares the association: a model in its own module wins (Epsilon::Task's :board is Epsilon::Board).
+      def model_for(name, context = nil)
         class_name = name.to_s.camelize
-        models = RedisOrm::Base.descendants
-        models.detect { |model| model.name == class_name } ||
-          models.detect { |model| model.name.to_s.split('::').last == class_name }
+        namespace = context&.name.to_s.deconstantize
+        models = RedisOrm::Base.descendants.select(&:name) # (a class without a name yet has no model name)
+
+        (namespace.present? && models.detect { |model| model.name == "#{namespace}::#{class_name}" }) ||
+          models.detect { |model| model.name == class_name } ||
+          models.detect { |model| model.model_name.singular == name.to_s } ||
+          models.detect { |model| model.name.split('::').last == class_name }
+      end
+
+      # the name an association is used under: its :as name, or :user for belongs_to :user
+      def association_name(assoc)
+        (assoc[:options][:as] || assoc[:foreign_models] || assoc[:foreign_model]).to_sym
+      end
+
+      # the model an association points to (nil for a polymorphic belongs_to, which can point to any)
+      def association_target(assoc)
+        return if assoc[:options][:polymorphic]
+
+        name = assoc[:type] == :has_many ? assoc[:foreign_models].to_s.singularize : assoc[:foreign_model]
+        model_for(name, self)
       end
 
       # *options* currently supports
