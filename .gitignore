@@ -3,3 +3,5 @@ redis.sock
 Gemfile.lock
 tmp/
 gemfiles/*.lock
+pkg/
+.ruby-version
